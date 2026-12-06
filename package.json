@@ -1,0 +1,14 @@
+{
+  "name": "dynabook",
+  "version": "0.1.0",
+  "private": true,
+  "description": "会思考、会画画的 AI 学习笔记本（原型）",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0"
+  }
+}

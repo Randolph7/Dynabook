@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Dynabook · 会思考的笔记本</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- 书架 -->
+<section id="shelf" class="view">
+  <header class="shelf-head">
+    <h1>Dynabook</h1>
+    <p class="sub">会思考、会画画的学习笔记本</p>
+    <div class="shelf-actions">
+      <button id="btnProfile" class="btn">关于我</button>
+      <button id="btnSettings" class="btn">设置</button>
+    </div>
+  </header>
+  <div id="keyWarn" class="warn hidden">还没有配置模型的 API Key，笔记本暂时不会回应。<a href="#" id="keyWarnLink">去设置</a></div>
+  <div id="books" class="books">
+    <button id="btnNew" class="book book-new"><span>＋</span><em>新建笔记本</em></button>
+  </div>
+</section>
+
+<!-- 笔记本 -->
+<section id="notebook" class="view hidden">
+  <div class="toolbar">
+    <button id="btnBack" class="tb" title="回到书架">‹ 书架</button>
+    <span id="nbTitle" class="nb-title"></span>
+    <span class="sep"></span>
+    <button data-tool="pen" class="tb tool active" title="笔 (P)">✒ 笔</button>
+    <button data-tool="eraser" class="tb tool" title="橡皮 (E)">⌫ 橡皮</button>
+    <button data-tool="lasso" class="tb tool" title="圈起来提问 (L)">◌ 圈问</button>
+    <button id="btnUndo" class="tb" title="撤销 (Ctrl+Z)">↶</button>
+    <button id="btnRedo" class="tb" title="重做 (Ctrl+Y)">↷</button>
+    <span class="sep"></span>
+    <button id="btnAsk" class="tb primary" title="让笔记本现在回应 (空格)">✎ 问笔记本</button>
+    <label class="tb toggle" title="停笔一会儿后自动回应"><input type="checkbox" id="autoReply" checked> 自动回应</label>
+    <span id="ghostBar" class="ghost-bar hidden">
+      <button id="btnAccept" class="tb ok">✓ 接受建议</button>
+      <button id="btnDismiss" class="tb">✗ 忽略</button>
+    </span>
+    <span class="grow"></span>
+    <button id="btnPrev" class="tb">‹</button>
+    <span id="pageNo" class="page-no">1 / 1</span>
+    <button id="btnNext" class="tb">›</button>
+    <button id="btnAddPage" class="tb" title="新的一页">＋页</button>
+    <span class="sep"></span>
+    <button id="btnClose" class="tb" title="结束本次学习，更新我的档案">合上笔记本</button>
+  </div>
+  <div class="nb-body">
+    <div id="stage" class="stage"><canvas id="paper"></canvas></div>
+    <aside class="side">
+      <div class="side-block">
+        <h3>学习地图</h3>
+        <div id="planView" class="plan"><p class="muted">开场后生成</p></div>
+      </div>
+      <div class="side-block">
+        <h3>笔记本看到的</h3>
+        <ul id="seeView" class="see"></ul>
+      </div>
+      <div id="status" class="status">就绪</div>
+    </aside>
+  </div>
+</section>
+
+<!-- 新建笔记本 -->
+<dialog id="dlgNew">
+  <form method="dialog" class="dlg">
+    <h2>新建笔记本</h2>
+    <label>这本笔记想学什么？<input name="purpose" required placeholder="比如：万有引力 / 什么是注意力机制"></label>
+    <label>为什么想学？（可选）<input name="motivation" placeholder="好奇 / 要考试 / 工作需要读论文…"></label>
+    <label>想学到多深？
+      <select name="depth">
+        <option>建立直觉，知道是怎么回事</option>
+        <option selected>系统理解，能讲给别人听</option>
+        <option>能做题、应付考试</option>
+        <option>专业深入，能推导和应用</option>
+      </select>
+    </label>
+    <label id="newProfileWrap" class="hidden">先介绍一下你自己（会记进你的档案，以后的笔记本都会参考）
+      <textarea name="profile" rows="4" placeholder="比如：高一学生，物理一般，喜欢看图理解，讨厌死记公式，爱踢足球"></textarea>
+    </label>
+    <div class="dlg-actions">
+      <button value="cancel" formnovalidate class="btn">取消</button>
+      <button value="ok" class="btn primary">翻开第一页</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 档案 -->
+<dialog id="dlgProfile">
+  <form method="dialog" class="dlg wide">
+    <h2>关于我 · 学习者档案</h2>
+    <p class="muted">笔记本会参考这份档案来调整讲法。每次「合上笔记本」，它会根据这次学习自动更新。你可以随时修改。</p>
+    <textarea id="profileText" rows="14"></textarea>
+    <details><summary>更新历史</summary><ul id="profileHistory" class="history"></ul></details>
+    <div class="dlg-actions">
+      <button value="cancel" class="btn">关闭</button>
+      <button value="save" class="btn primary">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 设置 -->
+<dialog id="dlgSettings">
+  <form method="dialog" class="dlg">
+    <h2>设置</h2>
+    <label>模型服务商
+      <select id="provider">
+        <option value="minimax">MiniMax（M4）</option>
+        <option value="anthropic">Anthropic Claude</option>
+      </select>
+    </label>
+    <p id="keyState" class="muted"></p>
+    <label><span id="keyLabel">API Key</span>（只保存在本机 data/config.json）<input id="apiKey" type="password" autocomplete="off" placeholder="留空则不修改"></label>
+    <label>模型（留空用默认）<input id="modelName"></label>
+    <label id="baseURLWrap">接口地址（留空用默认）<input id="baseURL"></label>
+    <label>思考深度（越低回应越快）
+      <select id="effort">
+        <option value="low">low：最快</option>
+        <option value="medium">medium</option>
+        <option value="high">high：最慢、最仔细</option>
+      </select>
+    </label>
+    <div class="dlg-actions">
+      <button value="cancel" class="btn">取消</button>
+      <button value="save" class="btn primary">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast hidden"></div>
+<svg id="pathSampler" width="0" height="0" style="position:absolute"><path id="samplerPath"/></svg>
+<script type="module" src="app.js"></script>
+</body>
+</html>

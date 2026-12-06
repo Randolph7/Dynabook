@@ -1,0 +1,5 @@
+node_modules/
+# 本机数据：API Key、学习者档案、笔记本内容，不进版本库
+data/
+.claude/settings.local.json
+*.tmp

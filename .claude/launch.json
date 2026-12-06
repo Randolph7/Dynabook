@@ -1,0 +1,18 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "dynabook",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["server.mjs"],
+      "port": 5178
+    },
+    {
+      "name": "dynabook-mock",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["server.mjs", "--mock"],
+      "port": 5179,
+      "env": { "PORT": "5179" }
+    }
+  ]
+}
