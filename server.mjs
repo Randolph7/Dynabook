@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { exec } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
-import { SYSTEM_PROMPT, REFLECT_PROMPT } from "./prompts.mjs";
+import { SYSTEM, REFLECT, CTX, ERR } from "./prompts.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, "public");
@@ -24,13 +24,15 @@ const PROVIDERS = {
   minimax: { label: "MiniMax", baseURL: "https://api.minimax.io/anthropic", model: "MiniMax-M4", envKey: "MINIMAX_API_KEY" },
   anthropic: { label: "Anthropic Claude", baseURL: "", model: "claude-opus-5-5", envKey: "ANTHROPIC_API_KEY" },
 };
-const DEFAULT_CONFIG = { provider: "minimax", effort: "low", keys: {}, models: {}, baseURLs: {} };
+const DEFAULT_CONFIG = { provider: "minimax", effort: "low", lang: "zh", keys: {}, models: {}, baseURLs: {} };
+const langOf = (x) => (x === "en" ? "en" : "zh");
 function loadConfig() {
   const raw = readJson(CONFIG_FILE, {});
   const cfg = { ...DEFAULT_CONFIG, ...raw, keys: { ...raw.keys }, models: { ...raw.models }, baseURLs: { ...raw.baseURLs } };
   if (raw.apiKey && !cfg.keys.anthropic) cfg.keys.anthropic = raw.apiKey;   // 兼容 v0.1 的配置格式
   delete cfg.apiKey; delete cfg.model;
   if (!PROVIDERS[cfg.provider]) cfg.provider = "minimax";
+  cfg.lang = langOf(cfg.lang);
   return cfg;
 }
 function saveConfig(cfg) { writeJson(CONFIG_FILE, cfg); }
@@ -47,7 +49,7 @@ function providerOf(cfg, id = cfg.provider) {
 function getClient(cfg) {
   const P = providerOf(cfg);
   if (P.id === "anthropic" && !P.key) return new Anthropic(); // 交给 SDK 解析环境变量 / `ant auth login`
-  if (!P.key) throw httpError(400, `还没有配置 ${P.label} 的 API Key：请在「设置」里填写。`);
+  if (!P.key) throw httpError(400, ERR[cfg.lang].noKey(P.label));
   return new Anthropic({ apiKey: P.key, ...(P.baseURL ? { baseURL: P.baseURL } : {}) });
 }
 function hasCredentials(cfg, id = cfg.provider) {
@@ -70,7 +72,7 @@ const nbFile = (id) => {
 function loadProfile() { return readJson(PROFILE_FILE, { text: "", history: [], updatedAt: null }); }
 function loadNotebook(id) {
   const nb = readJson(nbFile(id), null);
-  if (!nb) throw httpError(404, "笔记本不存在");
+  if (!nb) throw httpError(404, ERR[loadConfig().lang].noNotebook);
   return nb;
 }
 
@@ -102,15 +104,11 @@ function serveStatic(req, res, pathname) {
   });
 }
 function apiErrorMessage(e, cfg) {
-  const label = providerOf(cfg).label;
-  if (e instanceof Anthropic.AuthenticationError) {
-    return providerOf(cfg).id === "minimax"
-      ? "MiniMax 的 API Key 无效：请在「设置」里检查 Key，并确认「MiniMax 平台」选对了（国内版和国际版的 Key 不互通）。"
-      : `${label} 的 API Key 无效：请在「设置」里检查。`;
-  }
-  if (e instanceof Anthropic.RateLimitError) return "请求太频繁（限流），稍等再试。";
-  if (e instanceof Anthropic.APIError) return `${label} API 错误 ${e.status ?? ""}: ${e.message}`;
-  if (e?.message?.includes("apiKey") || e?.message?.includes("authentication")) return `还没有配置 ${label} 的 API Key：请在「设置」里填写。`;
+  const P = providerOf(cfg), E = ERR[cfg.lang];
+  if (e instanceof Anthropic.AuthenticationError) return P.id === "minimax" ? E.badKeyMinimax : E.badKey(P.label);
+  if (e instanceof Anthropic.RateLimitError) return E.rate;
+  if (e instanceof Anthropic.APIError) return E.api(P.label, e.status, e.message);
+  if (e?.message?.includes("apiKey") || e?.message?.includes("authentication")) return E.noKey(P.label);
   return e?.message || String(e);
 }
 
@@ -138,44 +136,36 @@ function buildRequest(cfg, { system, messages, max_tokens = 16000, format }) {
 }
 
 // 从模型输出里取出 JSON 对象（MiniMax 不保证结构化输出，可能夹带说明文字或代码块）
-function extractJson(text) {
+function extractJson(text, lang) {
   const a = text.indexOf("{"), b = text.lastIndexOf("}");
-  if (a < 0 || b < a) throw new Error("模型没有返回 JSON");
+  if (a < 0 || b < a) throw new Error(ERR[lang].noJson);
   return JSON.parse(text.slice(a, b + 1));
 }
 
 // ---------- 上下文拼装 ----------
 function buildTurnContext(nb, profile, body) {
+  const C = CTX[langOf(nb.lang)];
   const lines = [];
-  lines.push("【学习者档案】");
-  lines.push(profile.text?.trim() || "（暂无档案）");
-  lines.push("");
-  lines.push("【本笔记本】");
-  lines.push(`目的：${nb.purpose}`);
-  if (nb.motivation) lines.push(`动机：${nb.motivation}`);
-  if (nb.depth) lines.push(`期望深度：${nb.depth}`);
-  lines.push("");
-  lines.push("【学习地图】");
+  lines.push(C.profile, profile.text?.trim() || C.noProfile, "");
+  lines.push(C.notebook, `${C.purpose}: ${nb.purpose}`);
+  if (nb.motivation) lines.push(`${C.motivation}: ${nb.motivation}`);
+  if (nb.depth) lines.push(`${C.depth}: ${nb.depth}`);
+  lines.push("", C.plan);
   if (nb.plan?.nodes?.length) {
     const mark = { todo: "○", doing: "◐", done: "●" };
     lines.push(nb.plan.title || "");
-    for (const n of nb.plan.nodes) lines.push(`${mark[n.status] || "○"} ${n.id} ${n.name}（${n.status}）`);
-  } else lines.push("尚未生成（这是开场回合，请输出 plan）");
-  lines.push("");
-  lines.push("【最近的交流记录】（旧→新）");
+    for (const n of nb.plan.nodes) lines.push(`${mark[n.status] || "○"} ${n.id} ${n.name} (${n.status})`);
+  } else lines.push(C.noPlan);
+  lines.push("", C.log);
   const log = (nb.log || []).slice(-20);
-  if (!log.length) lines.push("（无）");
-  for (const e of log) lines.push(`${e.who === "ai" ? "笔记本写" : e.who === "see" ? "笔记本看到学习者" : "系统"}：${e.text}`);
-  lines.push("");
-  lines.push(`【当前页面】第 ${body.pageIndex + 1} 页 / 共 ${nb.pages.length} 页`);
-  lines.push(body.elements || "（空白页）");
-  lines.push("");
-  lines.push("【这一回合】");
+  if (!log.length) lines.push(C.none);
+  for (const e of log) lines.push(`${C.who[e.who] || C.who.sys}: ${e.text}`);
+  lines.push("", C.page(body.pageIndex + 1, nb.pages.length), body.elements || C.blank, "", C.turn);
   const t = body.trigger;
-  if (t === "start") lines.push("学习者刚打开这本新笔记本。请开场：在第一页上手写问候、标题，并手绘出为他定制的学习地图，然后用一个小问题或小任务邀请他动笔。");
-  else if (t === "lasso") lines.push(`学习者用橙色虚线圈住了区域 ${JSON.stringify(body.lasso)}，在问这块内容（附近可能写了问题）。请针对被圈的内容回应。`);
-  else if (t === "ask") lines.push("学习者点了「问笔记本」，希望你现在回应他刚写画的内容。");
-  else lines.push("学习者停笔了一会儿。请看他新写画的内容（红色）并回应；如果他明显还在进行中、不需要打扰，只输出 see 行即可。");
+  if (t === "start") lines.push(C.start);
+  else if (t === "lasso") lines.push(C.lasso(JSON.stringify(body.lasso)));
+  else if (t === "ask") lines.push(C.ask);
+  else lines.push(C.idle);
   return lines.join("\n");
 }
 
@@ -191,12 +181,13 @@ async function handleApi(req, res, url) {
       const P = providerOf(cfg, id);
       return [id, { label: P.label, model: P.model, baseURL: P.baseURL, hasKey: hasCredentials(cfg, id), defaultModel: PROVIDERS[id].model, defaultBaseURL: PROVIDERS[id].baseURL }];
     }));
-    return sendJson(res, 200, { provider: cfg.provider, hasKey: hasCredentials(cfg), effort: cfg.effort, providers, mock: MOCK });
+    return sendJson(res, 200, { provider: cfg.provider, hasKey: hasCredentials(cfg), effort: cfg.effort, lang: cfg.lang, providers, mock: MOCK });
   }
   if (p === "/api/config" && m === "POST") {
     const body = await readBody(req);
     const cfg = loadConfig();
     if (PROVIDERS[body.provider]) cfg.provider = body.provider;
+    if (body.lang) cfg.lang = langOf(body.lang);
     const id = cfg.provider;
     if (typeof body.apiKey === "string" && body.apiKey.trim()) cfg.keys[id] = body.apiKey.trim();
     if (["low", "medium", "high"].includes(body.effort)) cfg.effort = body.effort;
@@ -227,13 +218,14 @@ async function handleApi(req, res, url) {
   if (p === "/api/notebooks" && m === "GET") {
     const list = fs.readdirSync(NB_DIR).filter((f) => f.endsWith(".json")).map((f) => {
       const nb = readJson(path.join(NB_DIR, f), null);
-      return nb && { id: nb.id, title: nb.title, purpose: nb.purpose, createdAt: nb.createdAt, updatedAt: nb.updatedAt, pages: nb.pages?.length || 0, plan: nb.plan };
+      return nb && { id: nb.id, title: nb.title, purpose: nb.purpose, lang: langOf(nb.lang), createdAt: nb.createdAt, updatedAt: nb.updatedAt, pages: nb.pages?.length || 0, plan: nb.plan };
     }).filter(Boolean).sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
     return sendJson(res, 200, list);
   }
   if (p === "/api/notebooks" && m === "POST") {
     const body = await readBody(req);
-    if (!body.purpose?.trim()) throw httpError(400, "请写下这本笔记的目的");
+    const lang = langOf(body.lang || loadConfig().lang);
+    if (!body.purpose?.trim()) throw httpError(400, ERR[lang].noPurpose);
     const now = new Date().toISOString();
     const nb = {
       id: crypto.randomUUID(),
@@ -241,6 +233,7 @@ async function handleApi(req, res, url) {
       purpose: body.purpose.trim(),
       motivation: body.motivation?.trim() || "",
       depth: body.depth || "",
+      lang,
       createdAt: now, updatedAt: now,
       plan: null, pages: [{ items: [] }], log: [], profileNotes: [], pageIndex: 0,
     };
@@ -287,19 +280,20 @@ async function aiTurn(req, res) {
     const [, mediaType, data] = body.image.match(/^data:(image\/\w+);base64,(.*)$/) || [];
     if (data) content.push({ type: "image", source: { type: "base64", media_type: mediaType, data } });
   }
-  content.push({ type: "text", text: "现在输出本回合的 JSON Lines。" });
+  const lang = langOf(nb.lang);
+  content.push({ type: "text", text: CTX[lang].go });
 
-  if (MOCK) return mockTurn(body, send, res);
+  if (MOCK) return mockTurn(body, send, res, lang);
 
   let stream;
   res.on("close", () => { if (!res.writableEnded) stream?.abort(); });
   try {
-    const { api, params } = buildRequest(cfg, { system: SYSTEM_PROMPT, messages: [{ role: "user", content }] });
+    const { api, params } = buildRequest(cfg, { system: SYSTEM[lang], messages: [{ role: "user", content }] });
     stream = api.stream(params);
     stream.on("text", (t) => send("delta", { t }));
     const msg = await stream.finalMessage();
-    if (msg.stop_reason === "refusal") send("error", { message: "模型拒绝了这次请求。" });
-    else if (msg.stop_reason === "max_tokens") send("error", { message: "模型输出被截断（max_tokens），可以把思考深度调低。" });
+    if (msg.stop_reason === "refusal") send("error", { message: ERR[cfg.lang].refusal });
+    else if (msg.stop_reason === "max_tokens") send("error", { message: ERR[cfg.lang].truncated });
     send("done", { stop: msg.stop_reason, model: msg.model, usage: msg.usage });
   } catch (e) {
     if (!res.writableEnded) send("error", { message: apiErrorMessage(e, cfg) });
@@ -309,23 +303,45 @@ async function aiTurn(req, res) {
 
 // ---------- 演示模式（node server.mjs --mock）：不调用 API，回放固定指令，用来检查画板 ----------
 const MOCK = process.argv.includes("--mock");
-async function mockTurn(body, send, res) {
-  const start = [
-    { op: "see", text: "开场" },
-    { op: "write", text: "你好，我是这本笔记本。", x: 80, y: 70, size: 44, w: 900 },
-    { op: "plan", title: "万有引力", nodes: [{ id: "n1", name: "苹果为什么会掉", status: "doing" }, { id: "n2", name: "月亮为什么不掉", status: "todo" }, { id: "n3", name: "牛顿大炮", status: "todo" }, { id: "n4", name: "平方反比", status: "todo" }] },
-    { op: "path", d: "M 200 520 Q 190 380 260 330 Q 330 300 360 380 Q 400 470 330 520 Z" },
-    { op: "path", d: "M 280 520 L 285 700" },
-    { op: "circle", x: 560, y: 420, w: 40, h: 40 },
-    { op: "arrow", from: [580, 470], to: [580, 640] },
-    { op: "write", text: "苹果往下掉。月亮呢？\n在下面画出你觉得月亮会怎么动。", x: 660, y: 450, size: 32, w: 460 },
-  ];
-  const reply = [
-    { op: "see", text: "学习者画了一些笔迹（演示模式）" },
-    { op: "suggest", items: [{ op: "path", d: "M 600 1000 A 250 250 0 1 1 599 1000" }, { op: "write", text: "像这样一直绕？", x: 880, y: 960, size: 28, w: 260 }] },
-    { op: "write", text: "演示模式：灰色虚线是建议墨迹，可以接受或忽略。", x: 80, y: 1400, size: 30, w: 1000 },
-  ];
-  const lines = body.trigger === "start" ? start : reply;
+const MOCK_SCRIPT = {
+  zh: {
+    start: [
+      { op: "see", text: "开场" },
+      { op: "plan", title: "万有引力", nodes: [{ id: "n1", name: "苹果为什么会掉", status: "doing" }, { id: "n2", name: "月亮为什么不掉", status: "todo" }, { id: "n3", name: "牛顿大炮", status: "todo" }, { id: "n4", name: "平方反比", status: "todo" }] },
+      { op: "write", text: "万有引力", x: 80, y: 60, size: 48, w: 600 },
+      { op: "path", d: "M 200 520 Q 190 380 260 330 Q 330 300 360 380 Q 400 470 330 520 Z", label: "树冠" },
+      { op: "path", d: "M 280 520 L 285 700", label: "树干" },
+      { op: "circle", x: 560, y: 420, w: 40, h: 40, label: "苹果" },
+      { op: "arrow", from: [580, 470], to: [580, 640], label: "下落方向" },
+      { op: "write", text: "1666 年，一个苹果掉了下来。\n你觉得它为什么往下掉，而不是往上飞？写一个词就行。", x: 660, y: 440, size: 32, w: 460 },
+    ],
+    reply: [
+      { op: "see", text: "学习者画了一些笔迹（演示模式）" },
+      { op: "suggest", items: [{ op: "path", d: "M 600 1000 A 250 250 0 1 1 599 1000", label: "绕圈轨道" }, { op: "write", text: "像这样一直绕？", x: 880, y: 960, size: 28, w: 260 }] },
+      { op: "write", text: "演示模式：灰色虚线是建议墨迹，可以接受或忽略。", x: 80, y: 1400, size: 30, w: 1000 },
+    ],
+  },
+  en: {
+    start: [
+      { op: "see", text: "opening" },
+      { op: "plan", title: "Gravity", nodes: [{ id: "n1", name: "Why the apple falls", status: "doing" }, { id: "n2", name: "Why the Moon doesn't", status: "todo" }, { id: "n3", name: "Newton's cannon", status: "todo" }, { id: "n4", name: "The inverse square", status: "todo" }] },
+      { op: "write", text: "Gravity", x: 80, y: 60, size: 52, w: 600 },
+      { op: "path", d: "M 200 520 Q 190 380 260 330 Q 330 300 360 380 Q 400 470 330 520 Z", label: "tree crown" },
+      { op: "path", d: "M 280 520 L 285 700", label: "trunk" },
+      { op: "circle", x: 560, y: 420, w: 40, h: 40, label: "apple" },
+      { op: "arrow", from: [580, 470], to: [580, 640], label: "falling" },
+      { op: "write", text: "1666. An apple drops.\nWhy does it fall down, not up? One word is enough!", x: 660, y: 440, size: 34, w: 460 },
+    ],
+    reply: [
+      { op: "see", text: "The learner drew something (demo mode)" },
+      { op: "suggest", items: [{ op: "path", d: "M 600 1000 A 250 250 0 1 1 599 1000", label: "orbit" }, { op: "write", text: "Round and round like this?", x: 880, y: 960, size: 30, w: 280 }] },
+      { op: "write", text: "Demo mode: grey dashes are suggestion ink. Keep it or dismiss it.", x: 80, y: 1400, size: 32, w: 1000 },
+    ],
+  },
+};
+async function mockTurn(body, send, res, lang) {
+  const script = MOCK_SCRIPT[lang];
+  const lines = body.trigger === "start" ? script.start : script.reply;
   for (const op of lines) {
     const s = JSON.stringify(op) + "\n";
     for (let i = 0; i < s.length; i += 40) { send("delta", { t: s.slice(i, i + 40) }); await new Promise((r) => setTimeout(r, 30)); }
@@ -338,17 +354,19 @@ async function mockTurn(body, send, res) {
 async function reflect(res, nb) {
   const profile = loadProfile();
   const cfg = loadConfig();
-  const transcript = (nb.log || []).map((e) => `${e.who === "ai" ? "笔记本" : e.who === "see" ? "学习者(笔记本观察)" : "系统"}：${e.text}`).join("\n");
+  const lang = langOf(nb.lang), R = CTX[lang].reflect, C = CTX[lang];
+  const who = { ai: R.ai, see: R.learner, sys: R.sys };
+  const transcript = (nb.log || []).map((e) => `${who[e.who] || R.sys}: ${e.text}`).join("\n");
   const userText = [
-    "【现有档案】", profile.text || "（空）", "",
-    "【这本笔记】", `目的：${nb.purpose}`, `动机：${nb.motivation || "-"}`, `深度：${nb.depth || "-"}`,
-    `学习地图：${(nb.plan?.nodes || []).map((n) => `${n.name}(${n.status})`).join("；") || "-"}`, "",
-    "【过程中记下的观察】", (nb.profileNotes || []).map((t) => "- " + t).join("\n") || "（无）", "",
-    "【交流记录】", transcript || "（无）",
+    R.profile, profile.text || R.empty, "",
+    R.nb, `${C.purpose}: ${nb.purpose}`, `${C.motivation}: ${nb.motivation || "-"}`, `${C.depth}: ${nb.depth || "-"}`,
+    `${R.plan}: ${(nb.plan?.nodes || []).map((n) => `${n.name}(${n.status})`).join("; ") || "-"}`, "",
+    R.notes, (nb.profileNotes || []).map((t) => "- " + t).join("\n") || C.none, "",
+    R.log, transcript || C.none,
   ].join("\n");
   try {
     const { api, params } = buildRequest(cfg, {
-      system: REFLECT_PROMPT,
+      system: REFLECT[lang],
       messages: [{ role: "user", content: userText }],
       // Claude 用结构化输出保证格式；MiniMax 文档没有列出这个参数，靠提示词约束 + 宽松解析
       format: {
@@ -362,10 +380,10 @@ async function reflect(res, nb) {
       },
     });
     const msg = await api.create(params);
-    if (msg.stop_reason === "refusal") throw new Error("模型拒绝了这次请求。");
+    if (msg.stop_reason === "refusal") throw new Error(ERR[lang].refusal);
     const text = msg.content.filter((b) => b.type === "text").map((b) => b.text).join("");
-    const out = extractJson(text);
-    if (typeof out.profile !== "string" || !Array.isArray(out.changes)) throw new Error("模型返回的档案格式不对");
+    const out = extractJson(text, lang);
+    if (typeof out.profile !== "string" || !Array.isArray(out.changes)) throw new Error(ERR[lang].badProfile);
     profile.text = out.profile;
     profile.updatedAt = new Date().toISOString();
     profile.history = [...(profile.history || []), { at: profile.updatedAt, notebook: nb.title, changes: out.changes }].slice(-50);

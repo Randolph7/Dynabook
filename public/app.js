@@ -1,7 +1,11 @@
 // Dynabook 前端：书架 / 画板 / AI 指令执行器
+import { t, setLang, getLang, applyI18n } from "./i18n.js";
 const W = 1200, H = 1600;                 // 一页纸的逻辑尺寸
 const IDLE_MS = 2600;                     // 停笔多久后自动回应
-const FONT = 'KaiTi, STKaiti, "楷体", "Kaiti SC", serif';
+const FONT_ZH = 'KaiTi, STKaiti, "楷体", "Kaiti SC", serif';
+const FONT_EN = '"Segoe Print", "Ink Free", "Comic Sans MS", "Chalkboard SE", cursive';   // 圆润、偏卡通的手写体
+const hasCJK = (s) => /[　-鿿＀-￯]/.test(s);
+const fontFor = (text) => (hasCJK(text) ? FONT_ZH : FONT_EN);
 const COLORS = { user: "#1a1a1a", ai: "#1f3a8a", ghost: "rgba(110,110,110,.8)", lasso: "#e07b00" };
 const SNAP = { userOld: "#000000", userNew: "#e00000", ai: "#1f4fd0", ghost: "#a8a8a8", lasso: "#ff8c00" };
 
@@ -40,19 +44,29 @@ async function api(path, opts = {}) {
 // ---------------- 文字排版 ----------------
 const layoutCache = new WeakMap();
 function layoutText(it) {
-  const key = `${it.text}|${it.size}|${it.w}`;
+  const key = `${it.text}|${it.size}|${it.w}|${it.x}|${it.y}`;
   const c = layoutCache.get(it);
   if (c && c.key === key) return c;
-  mctx.font = `${it.size}px ${FONT}`;
+  mctx.font = `${it.size}px ${fontFor(it.text)}`;
   const lh = it.size * 1.4, maxW = it.w || 500;
   const lines = [];
   let cur = { chars: [], xs: [], width: 0 };
   const push = () => { lines.push(cur); cur = { chars: [], xs: [], width: 0 }; };
-  for (const ch of [...it.text]) {
-    if (ch === "\n") { push(); continue; }
-    const cw = mctx.measureText(ch).width;
-    if (cur.width + cw > maxW && cur.chars.length) push();
-    cur.chars.push(ch); cur.xs.push(cur.width); cur.width += cw;
+  // 按"词"换行：英文单词（连同后面的空格）不拆开，汉字逐字可断
+  const tokens = it.text.match(/\n|[A-Za-z0-9'’.,;:!?()\-–—"“”%+=/²³·^]+\s*|\s+|[^\s]/g) || [];
+  for (const tok of tokens) {
+    if (tok === "\n") { push(); continue; }
+    const chars = [...tok];
+    const widths = chars.map((ch) => mctx.measureText(ch).width);
+    const tw = widths.reduce((a, b) => a + b, 0);
+    if (cur.width + tw > maxW && cur.chars.length) {
+      push();
+      if (/^\s+$/.test(tok)) continue;   // 行首不留空格
+    }
+    chars.forEach((ch, i) => {
+      if (cur.width + widths[i] > maxW && cur.chars.length && tw > maxW) push();  // 超长单词才硬断
+      cur.chars.push(ch); cur.xs.push(cur.width); cur.width += widths[i];
+    });
   }
   push();
   lines.forEach((l, i) => (l.y = it.y + i * lh));
@@ -120,21 +134,42 @@ function drawItem(c, it, snap = false) {
   c.restore();
 }
 
+// 每个字固定的小抖动（由元素 id 和字序决定，重画时不变）：轻微旋转、上下浮动、大小变化，手写感更强
+function jitter(seed, i) {
+  let h = 2166136261;
+  for (const ch of seed + ":" + i) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
+  const r = (k) => (((h >>> (k * 5)) & 1023) / 1023) * 2 - 1;  // [-1, 1]
+  return { rot: r(0) * 0.11, dy: r(1), sc: 1 + r(2) * 0.08 };
+}
+
 function drawText(c, it, color) {
   const L = layoutText(it);
   c.save();
-  c.font = `${it.size}px ${FONT}`; c.fillStyle = color; c.textBaseline = "top";
+  const cjk = hasCJK(it.text);
+  c.font = `${it.size}px ${fontFor(it.text)}`; c.fillStyle = color; c.textBaseline = "top";
+  // 英文手写体再描一圈细边，像马克笔写的，更粗、更卡通
+  c.strokeStyle = color; c.lineWidth = cjk ? 0 : Math.max(0.6, it.size * 0.035); c.lineJoin = "round";
   if (it.ghost) c.globalAlpha = 0.75;
   let remain = it.prog === undefined ? Infinity : it.prog;
+  let n = 0;
+  const glyph = (ch, x, y, cw) => {
+    const j = jitter(it.id, n);
+    c.save();
+    c.translate(x + cw / 2, y + it.size / 2 + j.dy * it.size * (cjk ? 0.05 : 0.08));
+    c.rotate(j.rot * (cjk ? 0.6 : 1)); c.scale(j.sc, j.sc);
+    c.fillText(ch, -cw / 2, -it.size / 2);
+    if (c.lineWidth) c.strokeText(ch, -cw / 2, -it.size / 2);
+    c.restore();
+  };
   for (const line of L.lines) {
-    for (let i = 0; i < line.chars.length; i++) {
+    for (let i = 0; i < line.chars.length; i++, n++) {
       if (remain <= 0) { c.restore(); return; }
       const x = it.x + line.xs[i];
-      if (remain >= 1) c.fillText(line.chars[i], x, line.y);
+      const cw = (line.xs[i + 1] ?? line.width) - line.xs[i];
+      if (remain >= 1) glyph(line.chars[i], x, line.y, cw);
       else { // 正在写的这个字：从左往右"写"出来
-        const cw = (line.xs[i + 1] ?? line.width) - line.xs[i];
-        c.save(); c.beginPath(); c.rect(x - 2, line.y - 4, cw * remain + 2, L.lh + 4); c.clip();
-        c.fillText(line.chars[i], x, line.y); c.restore();
+        c.save(); c.beginPath(); c.rect(x - 4, line.y - 6, cw * remain + 4, L.lh + 8); c.clip();
+        glyph(line.chars[i], x, line.y, cw); c.restore();
       }
       remain -= 1;
     }
@@ -325,25 +360,95 @@ function snapshot(lasso) {
   return c.toDataURL("image/jpeg", 0.85);
 }
 
+// 两个矩形 [x,y,w,h] 是否重叠（带间距 m）
+function overlaps(a, b, m = 0) {
+  return a[0] < b[0] + b[2] + m && b[0] < a[0] + a[2] + m && a[1] < b[1] + b[3] + m && b[1] < a[1] + a[3] + m;
+}
+
+// 把学习者的笔画按位置聚成"一团一团"（相互靠近的算同一个东西）
+function clusterStrokes(strokes, gap = 40) {
+  const groups = strokes.map((s) => ({ box: bboxOf(s), items: [s] }));
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer: for (let i = 0; i < groups.length; i++) for (let j = i + 1; j < groups.length; j++) {
+      if (overlaps(groups[i].box, groups[j].box, gap)) {
+        groups[i] = { box: unionBox([groups[i].box, groups[j].box]), items: groups[i].items.concat(groups[j].items) };
+        groups.splice(j, 1); merged = true; break outer;
+      }
+    }
+  }
+  return groups;
+}
+
+// 给模型的页面元素清单：AI 画的每个"对象"一行（带标签），学习者的笔迹按团列出
 function describeElements() {
   const items = page().items;
-  if (!items.length) return "（空白页）";
+  const L = MSG[nb.lang === "en" ? "en" : "zh"];
+  if (!items.length) return L.blank;
   const out = [];
-  const aiText = items.filter((i) => i.who === "ai" && i.t === "text" && !i.ghost);
-  for (const t of aiText) out.push(`- 你写的文字「${t.text.replace(/\n/g, " ").slice(0, 40)}」范围 ${JSON.stringify(bboxOf(t).map(Math.round))}`);
-  const aiStrokes = items.filter((i) => i.who === "ai" && i.t === "stroke" && !i.ghost);
-  if (aiStrokes.length) out.push(`- 你画的线条 ${aiStrokes.length} 条，整体范围 ${JSON.stringify(unionBox(aiStrokes.map(bboxOf)))}`);
-  const ghosts = items.filter((i) => i.ghost);
-  if (ghosts.length) out.push(`- 尚未被接受的建议墨迹，范围 ${JSON.stringify(unionBox(ghosts.map(bboxOf)))}`);
+  const box = (b) => JSON.stringify(b.map(Math.round));
+  // AI 的对象（同一个指令画出的笔画共享 oid）
+  const objs = new Map();
+  for (const it of items) {
+    if (it.who !== "ai") continue;
+    const k = it.oid || (it.t === "text" ? it.id : "legacy-drawing");
+    if (!objs.has(k)) objs.set(k, []);
+    objs.get(k).push(it);
+  }
+  for (const group of [...objs.values()].slice(-30)) {
+    const first = group[0], b = unionBox(group.map(bboxOf));
+    const tag = first.ghost ? L.ghostTag : "";
+    if (first.t === "text") out.push(`- ${tag}${L.yourText}「${first.text.replace(/\n/g, " ").slice(0, 40)}」${L.at} ${box(b)}`);
+    else out.push(`- ${tag}${L.yourDrawing}${first.label ? `「${first.label}」` : ""} ${L.at} ${box(b)}`);
+  }
   const seen = nb.lastSeenAt || 0;
-  const oldInk = items.filter((i) => i.who === "user" && i.kind === "ink" && i.created <= seen);
-  const newInk = items.filter((i) => i.who === "user" && i.kind === "ink" && i.created > seen);
-  if (oldInk.length) out.push(`- 学习者之前的笔迹 ${oldInk.length} 笔，整体范围 ${JSON.stringify(unionBox(oldInk.map(bboxOf)))}`);
-  if (newInk.length) out.push(`- 学习者新写画的笔迹 ${newInk.length} 笔（截图中红色），范围 ${JSON.stringify(unionBox(newInk.map(bboxOf)))}`);
+  const ink = items.filter((i) => i.who === "user" && i.kind === "ink");
+  for (const g of clusterStrokes(ink).slice(-30)) {
+    const isNew = g.items.some((s) => s.created > seen);
+    out.push(`- ${isNew ? L.newInk : L.oldInk}（${g.items.length} ${L.strokes}）${L.at} ${box(g.box)}`);
+  }
   const all = unionBox(items.map(bboxOf));
-  if (all) out.push(`- 已占用内容最低到 y≈${all[1] + all[3]}，其下方为空白`);
+  if (all) out.push(L.lowest(Math.round(all[1] + all[3])));
   return out.join("\n");
 }
+
+// 写字前找空位：和页面上已有内容（含学习者笔迹）重叠就挪到最近的空白处
+function placeText(it, pg) {
+  const obstacles = pg.items.filter((i) => i.id !== it.id && i.kind !== "lasso").map(bboxOf);
+  const fits = () => {
+    const b = bboxOf(it);
+    return b[1] >= 20 && b[1] + b[3] <= H - 20 && b[0] + b[2] <= W - 20 && !obstacles.some((o) => overlaps(b, o, 12));
+  };
+  if (fits()) return;
+  const x0 = it.x, y0 = it.y, w0 = it.w;
+  const tries = [];
+  for (let d = 16; d <= H; d += 16) tries.push([x0, y0 + d], [x0, y0 - d]);   // 先在同一列上下找最近的空位
+  for (let y = 80; y <= H; y += 16) tries.push([60, y]);                        // 再试左边距那一列
+  for (const [x, y] of tries) {
+    if (y < 20 || y > H - 40) continue;
+    it.x = x; it.y = y; it.w = Math.max(it.size * 2, Math.min(w0, W - x - 30));
+    if (fits()) return;
+  }
+  it.x = x0; it.y = y0; it.w = w0;   // 整页都满了：保持原位
+}
+
+// 发给模型的固定说明文字（随笔记本语言）
+const MSG = {
+  zh: {
+    blank: "（空白页）", at: "范围", yourText: "你写的文字", yourDrawing: "你画的图形", ghostTag: "[建议墨迹] ",
+    newInk: "学习者新写画的笔迹（截图中红色）", oldInk: "学习者之前的笔迹", strokes: "笔",
+    lowest: (y) => `- 已占用内容最低到 y≈${y}，其下方为空白`,
+    suggested: "（给出建议墨迹）", accepted: "学习者接受了建议墨迹", dismissed: "学习者忽略了建议墨迹",
+  },
+  en: {
+    blank: "(blank page)", at: "box", yourText: "Your text", yourDrawing: "Your drawing", ghostTag: "[suggestion] ",
+    newInk: "Learner's NEW ink (red in the screenshot)", oldInk: "Learner's earlier ink", strokes: "strokes",
+    lowest: (y) => `- Content reaches down to y≈${y}; everything below is blank`,
+    suggested: "(offered suggestion ink) ", accepted: "Learner accepted the suggestion ink", dismissed: "Learner dismissed the suggestion ink",
+  },
+};
+const M = () => MSG[nb?.lang === "en" ? "en" : "zh"];
 
 // ---------------- AI 回合 ----------------
 async function aiTurn(trigger) {
@@ -353,7 +458,7 @@ async function aiTurn(trigger) {
   const lasso = trigger === "lasso" ? pendingLasso : null;
   pendingLasso = null;
   const turnStart = Date.now();
-  setStatus(trigger === "start" ? "笔记本正在翻开第一页…" : "笔记本在看…", "busy");
+  setStatus(trigger === "start" ? t("stOpening") : t("stLooking"), "busy");
   let chain = Promise.resolve();
   const enqueue = (op) => { chain = chain.then(() => execOp(op)).catch((e) => console.warn("op failed", op, e)); };
   let textBuf = "";
@@ -371,7 +476,7 @@ async function aiTurn(trigger) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ notebookId: nb.id, pageIndex: nb.pageIndex, trigger, lasso, image, elements }),
     });
-    if (!res.ok || !res.body) throw new Error("服务未响应：" + res.status);
+    if (!res.ok || !res.body) throw new Error(t("stNoServer", res.status));
     const reader = res.body.getReader(), dec = new TextDecoder();
     let sse = "";
     for (;;) {
@@ -397,7 +502,7 @@ async function aiTurn(trigger) {
   }
   nb.lastSeenAt = turnStart;
   busy = false;
-  if (failed) setStatus(failed, "err"); else setStatus("轮到你了");
+  if (failed) setStatus(failed, "err"); else setStatus(t("stYourTurn"));
   renderBase();
   scheduleSave();
   if (hasNewUserInk()) armIdle(IDLE_MS);
@@ -496,12 +601,24 @@ function animateItem(it, onPage, speedUp = 1) {
 }
 
 function opToItems(op, ghost, gid) {
+  let items;
   switch (op.op) {
-    case "write": return op.text ? [makeText(op, ghost, gid)] : [];
-    case "path": return op.d ? strokesFromPath(String(op.d), op.width, ghost, gid) : [];
-    case "arrow": return strokesFromArrow(op, ghost, gid);
-    case "circle": return strokesFromCircle({ x: clampX(op.x), y: clampY(op.y), w: Number(op.w) || 100, h: Number(op.h) || 60, width: op.width }, ghost, gid);
-    default: return [];
+    case "write": items = op.text ? [makeText(op, ghost, gid)] : []; break;
+    case "path": items = op.d ? strokesFromPath(String(op.d), op.width, ghost, gid) : []; break;
+    case "arrow": items = strokesFromArrow(op, ghost, gid); break;
+    case "circle": items = strokesFromCircle({ x: clampX(op.x), y: clampY(op.y), w: Number(op.w) || 100, h: Number(op.h) || 60, width: op.width }, ghost, gid); break;
+    default: items = [];
+  }
+  // 同一个指令画出的笔画属于同一个"对象"，带上模型给的标签，方便它下回合引用
+  const oid = uid(), label = typeof op.label === "string" ? op.label.slice(0, 40) : undefined;
+  for (const it of items) { it.oid = oid; if (label) it.label = label; }
+  return items;
+}
+
+async function drawOpItems(op, target, ghost, gid, speedUp) {
+  for (const it of opToItems(op, ghost, gid)) {
+    if (it.t === "text") placeText(it, target);
+    await animateItem(it, target, speedUp);
   }
 }
 
@@ -509,20 +626,19 @@ async function execOp(op) {
   if (!nb) return;
   switch (op.op) {
     case "see":
-      if (op.text && op.text !== "开场") { nb.log.push({ who: "see", text: op.text, at: Date.now() }); addSee(op.text); }
-      setStatus("笔记本在写…", "busy");
+      if (op.text && !/^(开场|opening)$/i.test(op.text.trim())) { nb.log.push({ who: "see", text: op.text, at: Date.now() }); addSee(op.text); }
+      setStatus(t("stWriting"), "busy");
       return;
     case "write": case "path": case "arrow": case "circle": {
       if (op.op === "write" && op.text) nb.log.push({ who: "ai", text: op.text, at: Date.now() });
-      const target = page();
-      for (const it of opToItems(op, false)) await animateItem(it, target);
+      await drawOpItems(op, page(), false);
       return;
     }
     case "suggest": {
       const gid = uid(), target = page();
       const texts = (op.items || []).filter((s) => s.op === "write").map((s) => s.text);
-      nb.log.push({ who: "ai", text: "（给出建议墨迹）" + texts.join(" "), at: Date.now() });
-      for (const sub of op.items || []) for (const it of opToItems(sub, true, gid)) await animateItem(it, target, 1.6);
+      nb.log.push({ who: "ai", text: M().suggested + texts.join(" "), at: Date.now() });
+      for (const sub of op.items || []) await drawOpItems(sub, target, true, gid, 1.6);
       updateGhostBar();
       return;
     }
@@ -532,7 +648,7 @@ async function execOp(op) {
       await new Promise((r) => setTimeout(r, 400));
       return;
     case "plan":
-      nb.plan = { title: op.title || "学习地图", nodes: (op.nodes || []).map((n, i) => ({ id: n.id || "n" + (i + 1), name: n.name || "", status: n.status || "todo" })) };
+      nb.plan = { title: op.title || t("planDefault"), nodes: (op.nodes || []).map((n, i) => ({ id: n.id || "n" + (i + 1), name: n.name || "", status: n.status || "todo" })) };
       renderPlan();
       return;
     case "progress": {
@@ -554,18 +670,18 @@ function updateGhostBar() {
 $("#btnAccept").onclick = () => {
   const ghosts = page().items.filter((i) => i.ghost && i.prog === undefined);
   commitChange(ghosts, ghosts.map((g) => ({ ...g, id: uid(), ghost: false })));
-  nb.log.push({ who: "sys", text: "学习者接受了建议墨迹", at: Date.now() });
+  nb.log.push({ who: "sys", text: M().accepted, at: Date.now() });
 };
 $("#btnDismiss").onclick = () => {
   const ghosts = page().items.filter((i) => i.ghost && i.prog === undefined);
   commitChange(ghosts, []);
-  nb.log.push({ who: "sys", text: "学习者忽略了建议墨迹", at: Date.now() });
+  nb.log.push({ who: "sys", text: M().dismissed, at: Date.now() });
 };
 
 // ---------------- 侧栏 / 翻页 ----------------
 function renderPlan() {
   const el = $("#planView");
-  if (!nb.plan?.nodes?.length) { el.innerHTML = '<p class="muted">开场后生成</p>'; return; }
+  if (!nb.plan?.nodes?.length) { el.innerHTML = '<p class="muted"></p>'; el.firstChild.textContent = t("planEmpty"); return; }
   const dot = { todo: "○", doing: "◐", done: "●" };
   el.innerHTML = `<div class="plan-title"></div><ol></ol>`;
   el.querySelector(".plan-title").textContent = nb.plan.title;
@@ -611,6 +727,7 @@ function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNo
 // ---------------- 书架 ----------------
 async function loadShelf() {
   cfg = await api("/api/config");
+  setLang(cfg.lang); applyI18n();
   $("#mockWarn").classList.toggle("hidden", !cfg.mock);
   $("#keyWarn").classList.toggle("hidden", cfg.hasKey || cfg.mock);
   const list = await api("/api/notebooks");
@@ -620,13 +737,14 @@ async function loadShelf() {
     const el = document.createElement("button");
     el.className = "book";
     const done = b.plan?.nodes?.filter((n) => n.status === "done").length || 0, total = b.plan?.nodes?.length || 0;
-    el.innerHTML = `<h4></h4><p></p><div class="meta"></div><span class="del" title="删除">×</span>`;
+    el.innerHTML = `<h4></h4><p></p><div class="meta"></div><span class="del">×</span>`;
+    el.querySelector(".del").title = t("del");
     el.querySelector("h4").textContent = b.title;
     el.querySelector("p").textContent = b.purpose;
-    el.querySelector(".meta").textContent = `${b.pages} 页 · ${total ? `进度 ${done}/${total}` : "未开始"} · ${new Date(b.updatedAt).toLocaleDateString()}`;
+    el.querySelector(".meta").textContent = t("meta", b.pages, done, total, new Date(b.updatedAt).toLocaleDateString(getLang() === "en" ? "en-US" : "zh-CN"));
     el.onclick = (e) => {
       if (e.target.classList.contains("del")) {
-        if (confirm(`删除笔记本「${b.title}」？此操作无法恢复。`)) api(`/api/notebooks/${b.id}`, { method: "DELETE" }).then(loadShelf);
+        if (confirm(t("confirmDelete", b.title))) api(`/api/notebooks/${b.id}`, { method: "DELETE" }).then(loadShelf);
         return;
       }
       openNotebook(b.id);
@@ -642,13 +760,13 @@ async function openNotebook(id) {
   $("#shelf").classList.add("hidden");
   $("#notebook").classList.remove("hidden");
   $("#nbTitle").textContent = nb.title;
-  if (cfg.mock) $("#nbTitle").insertAdjacentHTML("beforeend", '<span class="mock-tag">演示模式</span>');
+  if (cfg.mock) $("#nbTitle").insertAdjacentHTML("beforeend", `<span class="mock-tag">${t("mockTag")}</span>`);
   $("#seeView").innerHTML = "";
   nb.log.filter((e) => e.who === "see").slice(-8).forEach((e) => addSee(e.text));
   renderPlan();
   setTool("pen");
-  if (cfg.mock) setStatus("演示模式：不会调用模型", "err");
-  else setStatus(cfg.hasKey ? "就绪" : "还没有配置 API Key", cfg.hasKey ? "" : "err");
+  if (cfg.mock) setStatus(t("stMock"), "err");
+  else setStatus(cfg.hasKey ? t("stReady") : t("stNoKey"), cfg.hasKey ? "" : "err");
   resize();
   goPage(nb.pageIndex || 0);
   if (!nb.log.length && !nb.pages.some((p) => p.items.length)) aiTurn("start");
@@ -665,14 +783,14 @@ async function backToShelf() {
 $("#btnBack").onclick = backToShelf;
 
 $("#btnClose").onclick = async () => {
-  if (busy) return toast("笔记本还在写，稍等一下");
+  if (busy) return toast(t("busyWait"));
   await saveNow();
-  setStatus("正在根据这次学习更新你的档案…", "busy");
+  setStatus(t("stReflecting"), "busy");
   try {
     const r = await api(`/api/notebooks/${nb.id}/reflect`, { method: "POST" });
-    toast("档案已更新：\n" + r.changes.map((c) => "· " + c).join("\n"), 7000);
+    toast(t("profileUpdated") + "\n" + r.changes.map((c) => "· " + c).join("\n"), 7000);
   } catch (e) {
-    toast("档案更新失败：" + e.message, 6000);
+    toast(t("profileFailed") + e.message, 6000);
   }
   backToShelf();
 };
@@ -689,8 +807,8 @@ $("#dlgNew").addEventListener("close", async () => {
   const f = new FormData($("#dlgNew form"));
   try {
     const profileText = f.get("profile")?.trim();
-    if (profileText) await api("/api/profile", { method: "POST", body: { text: "## 基本背景（自述）\n" + profileText } });
-    const created = await api("/api/notebooks", { method: "POST", body: { purpose: f.get("purpose"), motivation: f.get("motivation"), depth: f.get("depth") } });
+    if (profileText) await api("/api/profile", { method: "POST", body: { text: t("profilePrefix") + profileText } });
+    const created = await api("/api/notebooks", { method: "POST", body: { purpose: f.get("purpose"), motivation: f.get("motivation"), depth: f.get("depth"), lang: getLang() } });
     openNotebook(created.id);
   } catch (e) { toast(e.message); }
 });
@@ -699,17 +817,17 @@ $("#btnProfile").onclick = async () => {
   const prof = await api("/api/profile");
   $("#profileText").value = prof.text || "";
   $("#profileHistory").innerHTML = (prof.history || []).slice().reverse().map((h) =>
-    `<li>${new Date(h.at).toLocaleString()} 《${escapeHtml(h.notebook)}》：${h.changes.map(escapeHtml).join("；")}</li>`).join("") || "<li>暂无</li>";
+    `<li>${new Date(h.at).toLocaleString()} 《${escapeHtml(h.notebook)}》: ${h.changes.map(escapeHtml).join("; ")}</li>`).join("") || `<li>${t("none")}</li>`;
   $("#dlgProfile").showModal();
 };
 $("#dlgProfile").addEventListener("close", async () => {
-  if ($("#dlgProfile").returnValue === "save") { await api("/api/profile", { method: "POST", body: { text: $("#profileText").value } }); toast("档案已保存"); }
+  if ($("#dlgProfile").returnValue === "save") { await api("/api/profile", { method: "POST", body: { text: $("#profileText").value } }); toast(t("profileSaved")); }
 });
 
 function fillProviderFields(id) {
   const P = cfg.providers[id];
-  $("#keyLabel").textContent = `${P.label} API Key`;
-  $("#keyState").textContent = P.hasKey ? `✓ 已配置 ${P.label} 的 API Key` : `尚未配置 ${P.label} 的 API Key`;
+  $("#keyLabel").textContent = t("keyLabel", P.label);
+  $("#keyState").textContent = P.hasKey ? t("keyOk", P.label) : t("keyMissing", P.label);
   $("#apiKey").value = "";
   $("#modelName").placeholder = P.defaultModel;
   $("#modelName").value = P.model === P.defaultModel ? "" : P.model;
@@ -728,6 +846,7 @@ $("#mmRegion").onchange = () => {
 const openSettings = async () => {
   cfg = await api("/api/config");
   $("#provider").value = cfg.provider;
+  $("#langSel").value = cfg.lang;
   $("#effort").value = cfg.effort;
   fillProviderFields(cfg.provider);
   $("#dlgSettings").showModal();
@@ -739,18 +858,24 @@ $("#dlgSettings").addEventListener("close", async () => {
   if ($("#dlgSettings").returnValue !== "save") return;
   const provider = $("#provider").value;
   await api("/api/config", { method: "POST", body: {
-    provider, apiKey: $("#apiKey").value, model: $("#modelName").value.trim(), effort: $("#effort").value,
+    lang: $("#langSel").value, provider, apiKey: $("#apiKey").value, model: $("#modelName").value.trim(), effort: $("#effort").value,
     ...(provider === "minimax" ? { baseURL: $("#baseURL").value.trim() } : {}),
   } });
   loadShelf();
-  toast("设置已保存");
+  toast(t("settingsSaved"));
 });
 
 function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 let toastTimer;
 function toast(msg, ms = 3000) {
-  const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden");
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add("hidden"), ms);
+  const el = $("#toast"); el.textContent = msg; el.classList.remove("hidden");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.add("hidden"), ms);
 }
+
+// 书架上的一键切换语言（界面语言；新建的笔记本也用这个语言）
+$("#btnLang").onclick = async () => {
+  await api("/api/config", { method: "POST", body: { lang: getLang() === "en" ? "zh" : "en" } });
+  loadShelf();
+};
 
 loadShelf();
