@@ -6,7 +6,7 @@ const FONT_ZH = 'KaiTi, STKaiti, "楷体", "Kaiti SC", serif';
 const FONT_EN = '"Segoe Print", "Ink Free", "Comic Sans MS", "Chalkboard SE", cursive';   // 圆润、偏卡通的手写体
 const hasCJK = (s) => /[　-鿿＀-￯]/.test(s);
 const fontFor = (text) => (hasCJK(text) ? FONT_ZH : FONT_EN);
-const COLORS = { user: "#1a1a1a", ai: "#1b1b1b", ghost: "rgba(110,110,110,.8)", lasso: "#e07b00" };
+const COLORS = { user: "#c62f28", ai: "#1b1b1b", ghost: "rgba(110,110,110,.8)", lasso: "#e07b00" };
 // AI 可用的点缀色：柔和的墨水色，墨水屏上也能分出深浅
 const PALETTE = { ink: "#1f3a8a", black: "#2a2a2a", red: "#c8423b", orange: "#d9822b", yellow: "#e9b949", green: "#3f8f5a", brown: "#8a5a3c", sky: "#4a90c8", purple: "#7a4fa0", gray: "#8a8a8a", pink: "#e07a9a" };
 const colorOf = (name) => PALETTE[String(name || "").toLowerCase()] || null;
@@ -1386,6 +1386,11 @@ if (new URLSearchParams(location.search).has("dev")) {
         if (ends && nb8(x, y).length !== 1) continue;
         const p = walk(x, y); if (p.length > 2) paths.push(p);
       }
+      // 按书写顺序排：先按字的位置从左到右，同一个字里从上到下；每笔从左/上端起笔
+      const cell = size * R * 0.55;
+      const box = (p) => { let x = Infinity, y = Infinity; for (const [a, b] of p) { x = Math.min(x, a); y = Math.min(y, b); } return [x, y]; };
+      for (const p of paths) { const [a, b] = p[0], [c, d] = p[p.length - 1]; if (c + d * 0.5 < a + b * 0.5) p.reverse(); p.k = box(p); }
+      paths.sort((p, q) => Math.floor(p.k[0] / cell) - Math.floor(q.k[0] / cell) || p.k[1] - q.k[1] || p.k[0] - q.k[0]);
       for (const p of paths) {
         const pts = p.filter((_, i) => i % 3 === 0 || i === p.length - 1).map(([px, py]) => [x0 + px / R, y0 + li * size * 1.4 + py / R]);
         out.push(pts);
@@ -1399,6 +1404,24 @@ if (new URLSearchParams(location.search).has("dev")) {
   window.dyna = {
     // 手写一段字（学习者的红色新笔迹）
     write(text, x, y, size = 36) { commitChange([], textStrokes(text, x, y, size).map(userStroke)); clearTimeout(idleTimer); },
+    // 录演示视频用：和 write / sketch / lasso 一样，但一笔一笔按手写速度画出来
+    async inkAnim(strokes, msPerPt = 9) {
+      for (const st of strokes) {
+        const full = st.pts, step = Math.max(1, Math.ceil(full.length / 40));
+        for (let k = 2; k <= full.length + step; k += step) { live = { ...st, pts: full.slice(0, Math.min(k, full.length)) }; requestPresent(); await new Promise((r) => setTimeout(r, msPerPt * step)); }
+        live = null; commitChange([], [st]); clearTimeout(idleTimer);
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    },
+    handWrite(text, x, y, size = 36) { return this.inkAnim(textStrokes(text, x, y, size).map(userStroke), 4); },
+    handSketch(d) { return this.inkAnim(samplePath(d, 3).map((p) => userStroke(humanize(p, 1.2))), 5); },
+    async handLasso(x, y, w, h) {
+      const pts = []; for (let a = -2.3; a <= Math.PI * 2 - 2.1; a += 0.05) pts.push([x + w / 2 + (w / 2 + 8) * Math.cos(a), y + h / 2 + (h / 2 + 8) * Math.sin(a), 0.5]);
+      const st = { id: uid(), t: "stroke", who: "user", kind: "lasso", w: 3, pts, created: Date.now() };
+      for (let k = 2; k <= pts.length + 3; k += 3) { live = { ...st, pts: pts.slice(0, Math.min(k, pts.length)) }; requestPresent(); await new Promise((r) => setTimeout(r, 16)); }
+      live = null; commitChange([], [st]);
+      pendingLasso = [x, y, w, h]; aiTurn("lasso"); return "started";
+    },
     // 手绘：SVG path，按 M 断成多笔
     sketch(d) { commitChange([], samplePath(d, 3).map((p) => userStroke(humanize(p, 1.2)))); clearTimeout(idleTimer); },
     // 圈问：在 (x,y,w,h) 画一个橙色虚线圈，然后让笔记本回应
