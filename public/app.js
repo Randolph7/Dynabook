@@ -438,9 +438,23 @@ function describeElements() {
   }
   const seen = nb.lastSeenAt || 0;
   const ink = items.filter((i) => i.who === "user" && i.kind === "ink");
+  const pg = page();
   for (const g of clusterStrokes(ink).slice(-30)) {
     const isNew = g.items.some((s) => s.created > seen);
     out.push(`- ${isNew ? L.newInk : L.oldInk}（${g.items.length} ${L.strokes}）${L.at} ${box(g.box)}`);
+    // 笔画少的一团多半是画的图：逐笔列出，并给每笔一个 id（u1、u2…），箭头可以直接指向它
+    // 空线 / 下划线（扁平的一笔）无论在哪一团里都单独列出：学习者留的空位，要把答案写在它上面
+    const isFlat = (st) => { const b = bboxOf(st); return b[3] < 16 && b[2] > 50; };
+    if (g.items.length > 8) for (const st of g.items.filter(isFlat)) {
+      if (!st.uref) st.uref = "u" + (pg.inkSeq = (pg.inkSeq || 0) + 1);
+      out.push(`  · id=${st.uref} ${L.blankLine} ${L.at} ${box(bboxOf(st))}`);
+    }
+    if (g.items.length <= 8) for (const st of g.items) {
+      if (!st.uref) st.uref = "u" + (pg.inkSeq = (pg.inkSeq || 0) + 1);
+      const b = bboxOf(st), p0 = st.pts[0], p1 = st.pts[st.pts.length - 1];
+      const closed = Math.hypot(p0[0] - p1[0], p0[1] - p1[1]) < 0.3 * Math.hypot(b[2], b[3]) && b[2] > 20 && b[3] > 20;
+      out.push(`  · id=${st.uref} ${closed ? L.loop : isFlat(st) ? L.blankLine : L.line} center=[${Math.round(b[0] + b[2] / 2)},${Math.round(b[1] + b[3] / 2)}] ${L.at} ${box(b)}`);
+    }
   }
   const all = unionBox(items.map(bboxOf));
   if (all) out.push(L.lowest(Math.round(all[1] + all[3])));
@@ -463,10 +477,14 @@ function placeText(it, pg) {
   // 小字号的标注（≤28）可以贴着本回合自己画的图写；正文仍然要避开所有线条；别的文字、学习者笔迹、之前的内容都要避开
   // 扁平的笔画（下划线、留空的横线）也不算：字就是要写在线上的，比如帮学习者补完公式的空位
   const flat = (i) => i.t === "stroke" && bboxOf(i)[3] < 14 && bboxOf(i)[2] > 40;
-  const obstacles = pg.items.filter((i) => i.id !== it.id && i.kind !== "lasso" && !flat(i) && !(it.size <= 28 && i.who === "ai" && i.t === "stroke" && i.turn === it.turn)).map(bboxOf);
+  const own = (i) => it.size <= 28 && i.who === "ai" && i.t === "stroke" && i.turn === it.turn;
+  const obstacles = pg.items.filter((i) => i.id !== it.id && i.kind !== "lasso" && !flat(i) && !own(i)).map(bboxOf);
+  // 标注可以贴着本回合的图，但不能压在线条上：按实际笔画的点判断，而不是外框
+  const ownPts = pg.items.filter((i) => i.id !== it.id && own(i)).flatMap((i) => i.pts);
   const fits = () => {
-    const b = bboxOf(it);
-    return b[1] >= 20 && b[1] + b[3] <= H - 20 && b[0] + b[2] <= W - 20 && !obstacles.some((o) => overlaps(b, o, 12));
+    const b = bboxOf(it), m = 4;
+    return b[1] >= 20 && b[1] + b[3] <= H - 20 && b[0] + b[2] <= W - 20 && !obstacles.some((o) => overlaps(b, o, 12)) &&
+      !ownPts.some(([x, y]) => x > b[0] - m && x < b[0] + b[2] + m && y > b[1] - m && y < b[1] + b[3] + m);
   };
   if (fits()) return;
   const x0 = it.x, y0 = it.y, w0 = it.w;
@@ -488,13 +506,13 @@ function placeText(it, pg) {
 const MSG = {
   zh: {
     blank: "（空白页）", at: "范围", yourText: "你写的文字", yourDrawing: "你画的图形", ghostTag: "[建议墨迹] ",
-    newInk: "学习者新写画的笔迹（截图中红色）", oldInk: "学习者之前的笔迹", strokes: "笔",
+    newInk: "学习者新写画的笔迹（截图中红色）", oldInk: "学习者之前的笔迹", strokes: "笔", loop: "封闭图形", line: "线条", blankLine: "空线/下划线（可能是留给答案的空位）",
     lowest: (y) => `- 已占用内容最低到 y≈${y}，其下方为空白`,
     suggested: "（给出建议墨迹）", drew: (s) => `（画了一幅图：${s}）`, holdTag: "正在画的插图（还没画完，位置已占用）", accepted: "学习者接受了建议墨迹", dismissed: "学习者忽略了建议墨迹",
   },
   en: {
     blank: "(blank page)", at: "box", yourText: "Your text", yourDrawing: "Your drawing", ghostTag: "[suggestion] ",
-    newInk: "Learner's NEW ink (red in the screenshot)", oldInk: "Learner's earlier ink", strokes: "strokes",
+    newInk: "Learner's NEW ink (red in the screenshot)", oldInk: "Learner's earlier ink", strokes: "strokes", loop: "closed shape", line: "line", blankLine: "blank line / underline (maybe a gap left for the answer)",
     lowest: (y) => `- Content reaches down to y≈${y}; everything below is blank`,
     suggested: "(offered suggestion ink) ", drew: (s) => `(drew a picture: ${s})`, holdTag: "Illustration being drawn (not finished; space reserved)", accepted: "Learner accepted the suggestion ink", dismissed: "Learner dismissed the suggestion ink",
   },
@@ -634,8 +652,15 @@ const clampY = (y) => Math.max(10, Math.min(H - 10, Number(y) || 0));
 function makeText(op, ghost, gid) {
   const size = Math.max(16, Math.min(80, Number(op.size) || 34));
   const x = clampX(op.x ?? 80), y = clampY(op.y ?? 80);
-  const w = Math.max(size * 2, Math.min(W - x - 30, Number(op.w) || 500));
-  return { id: uid(), t: "text", who: "ai", text: String(op.text ?? ""), x, y, w, size, ghost, gid, color: op.color, turn: curTurn, created: Date.now() };
+  let w = Math.max(size * 2, Math.min(W - x - 30, Number(op.w) || 500));
+  // 模型按自己估的字宽定 w，手写字体往往更宽：只差一点就换行的短句，放宽成一行（模型是按一行来安排后面的位置的）
+  const text = String(op.text ?? "");
+  if (!text.includes("\n")) {
+    mctx.font = `${size}px ${fontFor(text)}`;
+    const nat = mctx.measureText(text).width * 1.06 + 4;
+    if (nat > w && nat <= w * 1.4) w = Math.min(W - x - 30, nat);
+  }
+  return { id: uid(), t: "text", who: "ai", text, x, y, w, size, ghost, gid, color: op.color, turn: curTurn, created: Date.now() };
 }
 
 // 把 SVG path 采样成点序列；遇到 M 跳转就断开成多笔
@@ -730,7 +755,7 @@ function fillItems(op, ghost, gid) {
 
 // 按 id 找页面上已画的对象（中心和外框）
 function findNamed(name) {
-  const its = page().items.filter((i) => i.name === name);
+  const its = page().items.filter((i) => i.name === name || i.uref === name);
   if (!its.length) return null;
   const b = unionBox(its.map(bboxOf));
   return { cx: b[0] + b[2] / 2, cy: b[1] + b[3] / 2, rx: b[2] / 2, ry: b[3] / 2 };
@@ -763,6 +788,24 @@ function dashify(pts, on = 16, off = 11) {
   if (cur.length) out.push(cur);
   return out.filter((p) => p.length > 1);
 }
+// 按关系定位，坐标由程序算：
+//   "around":"earth"          圆心放在 earth 的中心（轨道、同心圆）
+//   "on":"orbit","at":45      圆心放在 orbit 的轮廓上，45° 方向（0° 向右，90° 向上）
+//   "on":"earth","at":90,"outside":true   贴在 earth 外面（比如站在地球上的苹果）
+function placeByRelation(op) {
+  op = { ...op };
+  if (typeof op.around === "string") { const c = findNamed(op.around); if (c) { op.cx = c.cx; op.cy = c.cy; } }
+  if (typeof op.on === "string") {
+    const c = findNamed(op.on);
+    if (c) {
+      const a = ((Number(op.at) || 0) * Math.PI) / 180, r = Math.max(2, Number(op.rx ?? op.r) || 40);
+      const extra = op.outside ? r + 2 : 0;
+      op.cx = c.cx + (c.rx + extra) * Math.cos(a); op.cy = c.cy - (c.ry + extra) * Math.sin(a);
+    }
+  }
+  return op;
+}
+
 function strokesFromEllipse(op, ghost, gid) {
   const cx = Number(op.cx) || 0, cy = Number(op.cy) || 0, rx = Math.max(2, Number(op.rx ?? op.r) || 40), ry = Math.max(2, Number(op.ry ?? op.r) || rx);
   const pts = [], a0 = -2.2 + Math.random() * 0.6, over = op.dashed ? 0 : 0.18;
@@ -855,7 +898,7 @@ function opToItems(op, ghost, gid) {
       items = [...(op.fill ? fillItems(op, ghost, gid) : []), ...(op.outline === false ? [] : strokesFromPath(String(op.d), op.width, ghost, gid, op.color, op.dashed))];
       break;
     case "arrow": items = strokesFromArrow(op, ghost, gid); break;
-    case "ellipse": items = [...(op.fill ? fillItems({ ...op, d: ellipseD(op) }, ghost, gid) : []), ...strokesFromEllipse(op, ghost, gid)]; break;
+    case "ellipse": op = placeByRelation(op); items = [...(op.fill ? fillItems({ ...op, d: ellipseD(op) }, ghost, gid) : []), ...strokesFromEllipse(op, ghost, gid)]; break;
     case "circle": items = strokesFromCircle({ x: clampX(op.x), y: clampY(op.y), w: Number(op.w) || 100, h: Number(op.h) || 60, width: op.width, color: op.color }, ghost, gid); break;
     default: items = [];
   }
@@ -866,7 +909,25 @@ function opToItems(op, ghost, gid) {
   return items;
 }
 
+// 圈：落在本回合自己写的字上时，按那段字实际排出来的位置重新套圈（模型估的位置常因换行、挪位而偏）；并且不出页面
+function fitCircle(op, pg) {
+  let box = [Number(op.x) || 0, Number(op.y) || 0, Number(op.w) || 100, Number(op.h) || 60];
+  const area = (b) => Math.max(0, b[2]) * Math.max(0, b[3]);
+  const inter = (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]), Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1])];
+  let best = null, bestA = 0;
+  for (const it of pg.items) {
+    if (it.t !== "text" || it.who !== "ai" || it.turn !== curTurn) continue;
+    const a = area(inter(box, bboxOf(it)));
+    if (a > bestA) { bestA = a; best = it; }
+  }
+  if (best && bestA > area(box) * 0.15) box = bboxOf(best).slice();
+  box[0] = Math.max(20, box[0]); box[1] = Math.max(20, box[1]);
+  box[2] = Math.min(box[2], W - 30 - box[0]); box[3] = Math.min(box[3], H - 30 - box[1]);
+  return { ...op, x: box[0], y: box[1], w: box[2], h: box[3] };
+}
+
 async function drawOpItems(op, target, ghost, gid, speedUp) {
+  if (op.op === "circle") op = fitCircle(op, target);
   for (const it of opToItems(op, ghost, gid)) {
     if (it.t === "text") placeText(it, target);
     await animateItem(it, target, (speedUp || 1) * (it.w < 1.5 ? 4 : 1));
