@@ -103,7 +103,11 @@ function serveStatic(req, res, pathname) {
 }
 function apiErrorMessage(e, cfg) {
   const label = providerOf(cfg).label;
-  if (e instanceof Anthropic.AuthenticationError) return `${label} 的 API Key 无效：请在「设置」里检查。`;
+  if (e instanceof Anthropic.AuthenticationError) {
+    return providerOf(cfg).id === "minimax"
+      ? "MiniMax 的 API Key 无效：请在「设置」里检查 Key，并确认「MiniMax 平台」选对了（国内版和国际版的 Key 不互通）。"
+      : `${label} 的 API Key 无效：请在「设置」里检查。`;
+  }
   if (e instanceof Anthropic.RateLimitError) return "请求太频繁（限流），稍等再试。";
   if (e instanceof Anthropic.APIError) return `${label} API 错误 ${e.status ?? ""}: ${e.message}`;
   if (e?.message?.includes("apiKey") || e?.message?.includes("authentication")) return `还没有配置 ${label} 的 API Key：请在「设置」里填写。`;

@@ -8,6 +8,13 @@
       "port": 5178
     },
     {
+      "name": "dynabook-test",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["server.mjs"],
+      "port": 5180,
+      "env": { "PORT": "5180" }
+    },
+    {
       "name": "dynabook-mock",
       "runtimeExecutable": "node",
       "runtimeArgs": ["server.mjs", "--mock"],

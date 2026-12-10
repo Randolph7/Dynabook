@@ -118,7 +118,14 @@
     <p id="keyState" class="muted"></p>
     <label><span id="keyLabel">API Key</span>（只保存在本机 data/config.json）<input id="apiKey" type="password" autocomplete="off" placeholder="留空则不修改"></label>
     <label>模型（留空用默认）<input id="modelName"></label>
-    <label id="baseURLWrap">接口地址（留空用默认）<input id="baseURL"></label>
+    <label id="baseURLWrap">MiniMax 平台（Key 在哪个平台申请的就选哪个，两边不互通）
+      <select id="mmRegion">
+        <option value="intl">国际版 platform.minimax.io</option>
+        <option value="cn">国内版 platform.minimaxi.com</option>
+        <option value="custom">自定义接口地址</option>
+      </select>
+      <input id="baseURL" class="hidden" placeholder="https://.../anthropic">
+    </label>
     <label>思考深度（越低回应越快）
       <select id="effort">
         <option value="low">low：最快</option>

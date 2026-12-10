@@ -714,9 +714,17 @@ function fillProviderFields(id) {
   $("#modelName").placeholder = P.defaultModel;
   $("#modelName").value = P.model === P.defaultModel ? "" : P.model;
   $("#baseURLWrap").classList.toggle("hidden", id !== "minimax");
-  $("#baseURL").placeholder = P.defaultBaseURL;
-  $("#baseURL").value = P.baseURL === P.defaultBaseURL ? "" : P.baseURL;
+  const region = P.baseURL === MM_URLS.intl ? "intl" : P.baseURL === MM_URLS.cn ? "cn" : "custom";
+  $("#mmRegion").value = region;
+  $("#baseURL").value = P.baseURL;
+  $("#baseURL").classList.toggle("hidden", region !== "custom");
 }
+const MM_URLS = { intl: "https://api.minimax.io/anthropic", cn: "https://api.minimaxi.com/anthropic" };
+$("#mmRegion").onchange = () => {
+  const r = $("#mmRegion").value;
+  $("#baseURL").classList.toggle("hidden", r !== "custom");
+  if (r !== "custom") $("#baseURL").value = MM_URLS[r];
+};
 const openSettings = async () => {
   cfg = await api("/api/config");
   $("#provider").value = cfg.provider;
