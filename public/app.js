@@ -6,6 +6,8 @@ const FONT_ZH = 'KaiTi, STKaiti, "楷体", "Kaiti SC", serif';
 const FONT_EN = '"Segoe Print", "Ink Free", "Comic Sans MS", "Chalkboard SE", cursive';   // 圆润、偏卡通的手写体
 const hasCJK = (s) => /[　-鿿＀-￯]/.test(s);
 const fontFor = (text) => (hasCJK(text) ? FONT_ZH : FONT_EN);
+// 墨水屏模式：存在这台设备的 localStorage 里（电脑和电纸本各自设置）
+let EINK = localStorage.getItem("dyna.eink") === "1" || /[?&]eink=1/.test(location.search);
 const COLORS = { user: "#c62f28", ai: "#1b1b1b", ghost: "rgba(110,110,110,.8)", lasso: "#e07b00" };
 // AI 可用的点缀色：柔和的墨水色，墨水屏上也能分出深浅
 const PALETTE = { ink: "#1f3a8a", black: "#2a2a2a", red: "#c8423b", orange: "#d9822b", yellow: "#e9b949", green: "#3f8f5a", brown: "#8a5a3c", sky: "#4a90c8", purple: "#7a4fa0", gray: "#8a8a8a", pink: "#e07a9a" };
@@ -105,14 +107,14 @@ function itemColor(it, snap) {
   if (it.ghost) return COLORS.ghost;
   if (it.kind === "lasso") return COLORS.lasso;
   if (it.who === "ai") return COLORS.ai;   // 纯黑白：模型给的颜色一律忽略
-  return COLORS.user;
+  return EINK ? "#000000" : COLORS.user;   // 黑白屏上红色只是灰：改成纯黑，靠加粗区分
 }
 
 function drawItem(c, it, snap = false) {
   if (!it.off && !it.faint) return drawItemRaw(c, it, snap);
   c.save();
   if (it.off) c.translate(it.off[0], it.off[1]);
-  if (it.faint) c.globalAlpha = 0.3;
+  if (it.faint) c.globalAlpha = EINK ? 0.45 : 0.3;
   try { drawItemRaw(c, it, snap); } finally { c.restore(); }
 }
 function drawItemRaw(c, it, snap) {
@@ -133,7 +135,8 @@ function drawItemRaw(c, it, snap) {
     c.stroke(); c.restore(); return;
   }
   if (n === 1) { c.beginPath(); c.arc(pts[0][0], pts[0][1], it.w * 0.6, 0, Math.PI * 2); c.fill(); c.restore(); return; }
-  const width = (p) => it.w * (0.45 + (p ?? 0.5) * 1.1);
+  const wk = EINK && it.who === "user" ? 1.5 : 1;
+  const width = (p) => wk * it.w * (0.45 + (p ?? 0.5) * 1.1);
   const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
   let prev = pts[0];
   for (let i = 1; i < n; i++) {
@@ -229,7 +232,19 @@ function renderBase() {
   for (const it of page().items) if (it.prog === undefined && !it.moving) drawItem(bctx, it);
   present();
 }
+// 墨水屏刷新慢：AI 动画最多约 8 帧/秒，最后一帧一定补上；学习者正在落笔时不限速
+let lastPresent = 0, presentTail = null;
 function present() {
+  if (EINK && !live) {
+    const now = performance.now();
+    clearTimeout(presentTail);
+    if (now - lastPresent < 120) { presentTail = setTimeout(() => { if (nb) presentNow(); }, 125); return; }
+    lastPresent = now;
+  }
+  presentNow();
+}
+function presentNow() {
+  lastPresent = performance.now();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(base, 0, 0);
   ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
@@ -1304,6 +1319,7 @@ const openSettings = async () => {
   $("#langSel").value = cfg.lang;
   $("#effort").value = cfg.effort;
   $("#speed").value = cfg.speed || "fast";
+  $("#eink").checked = EINK;
   fillProviderFields(cfg.provider);
   $("#dlgSettings").showModal();
 };
@@ -1312,6 +1328,7 @@ $("#btnSettings").onclick = openSettings;
 $("#keyWarnLink").onclick = (e) => { e.preventDefault(); openSettings(); };
 $("#dlgSettings").addEventListener("close", async () => {
   if ($("#dlgSettings").returnValue !== "save") return;
+  setEink($("#eink").checked);
   const provider = $("#provider").value;
   await api("/api/config", { method: "POST", body: {
     lang: $("#langSel").value, provider, apiKey: $("#apiKey").value, model: $("#modelName").value.trim(), effort: $("#effort").value, speed: $("#speed").value,
@@ -1320,6 +1337,14 @@ $("#dlgSettings").addEventListener("close", async () => {
   loadShelf();
   toast(t("settingsSaved"));
 });
+
+function setEink(on) {
+  EINK = on;
+  localStorage.setItem("dyna.eink", on ? "1" : "0");
+  document.body.classList.toggle("eink", on);
+  if (nb) renderBase();
+}
+document.body.classList.toggle("eink", EINK);
 
 function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 let toastTimer;

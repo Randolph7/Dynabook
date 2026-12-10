@@ -60,6 +60,11 @@ button { font: inherit; cursor: pointer; }
 
 .nb-body { flex: 1; display: flex; min-height: 0; }
 .stage { flex: 1; display: flex; justify-content: center; align-items: flex-start; overflow-x: hidden; overflow-y: scroll; padding: 14px; min-width: 0; }
+label.check { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; }
+label.check input { width: auto; margin-top: 3px; }
+/* 墨水屏：纯白纸、去阴影和过渡（刷新慢，渐变会留残影） */
+body.eink { --paper: #ffffff; }
+body.eink * { box-shadow: none !important; transition: none !important; animation: none !important; }
 #paper { background: var(--paper); box-shadow: 0 2px 14px rgba(0,0,0,.15); touch-action: none; cursor: crosshair; display: block; }
 .side { width: 260px; border-left: 1px solid var(--line); background: #f6f3ec; display: flex; flex-direction: column; padding: 12px 14px; gap: 14px; overflow: auto; }
 .side h3 { margin: 0 0 6px; font-size: 13px; color: var(--muted); font-weight: normal; letter-spacing: 1px; }
