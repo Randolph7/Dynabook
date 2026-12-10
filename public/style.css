@@ -57,7 +57,7 @@ button { font: inherit; cursor: pointer; }
 .ghost-bar { display: inline-flex; gap: 4px; }
 
 .nb-body { flex: 1; display: flex; min-height: 0; }
-.stage { flex: 1; display: flex; justify-content: center; align-items: flex-start; overflow: auto; padding: 14px; }
+.stage { flex: 1; display: flex; justify-content: center; align-items: flex-start; overflow-x: hidden; overflow-y: scroll; padding: 14px; min-width: 0; }
 #paper { background: var(--paper); box-shadow: 0 2px 14px rgba(0,0,0,.15); touch-action: none; cursor: crosshair; display: block; }
 .side { width: 260px; border-left: 1px solid var(--line); background: #f6f3ec; display: flex; flex-direction: column; padding: 12px 14px; gap: 14px; overflow: auto; }
 .side h3 { margin: 0 0 6px; font-size: 13px; color: var(--muted); font-weight: normal; letter-spacing: 1px; }

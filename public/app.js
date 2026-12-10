@@ -171,7 +171,7 @@ function requestPresent() {
 function resize() {
   if (!nb) return;
   const stage = $("#stage");
-  scale = Math.min((stage.clientWidth - 30) / W, 1.1);
+  scale = Math.min((stage.clientWidth - 32) / W, 1.1);   // clientWidth 已扣除常驻的竖向滚动条
   dpr = window.devicePixelRatio || 1;
   canvas.style.width = W * scale + "px"; canvas.style.height = H * scale + "px";
   canvas.width = base.width = Math.round(W * scale * dpr);
@@ -256,6 +256,8 @@ function endStroke() {
 }
 canvas.addEventListener("pointerup", endStroke);
 canvas.addEventListener("pointercancel", endStroke);
+canvas.addEventListener("lostpointercapture", endStroke);   // 松手事件丢了也能收笔
+window.addEventListener("blur", endStroke);
 
 function eraseAt([x, y]) {
   const r = 16 / Math.max(scale, 0.5);
@@ -467,14 +469,27 @@ function animateItem(it, onPage, speedUp = 1) {
     it.prog = 0;
     onPage.items.push(it);
     const t0 = performance.now();
-    const step = (now) => {
-      const f = Math.min(1, (now - t0) / dur);
-      it.prog = f * total;
-      if (nb && page() === onPage) present();
-      if (f < 1) return requestAnimationFrame(step);
+    let finished = false;
+    // 收尾不依赖动画帧：窗口被遮挡/最小化/节能时浏览器会暂停 requestAnimationFrame，
+    // 所以另设一个按时间触发的兜底，到点一定画完并继续下一个动作。
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(guard);
       delete it.prog;
-      if (nb && page() === onPage) { drawItem(bctx, it); present(); }
+      try { if (nb && page() === onPage) { drawItem(bctx, it); present(); } } catch (e) { console.warn("绘制失败", e); }
       resolve();
+    };
+    const guard = setTimeout(finish, dur + 300);
+    const step = (now) => {
+      if (finished) return;
+      try {
+        const f = Math.min(1, (now - t0) / dur);
+        if (f >= 1) return finish();
+        it.prog = f * total;
+        if (nb && page() === onPage) present();
+        requestAnimationFrame(step);
+      } catch (e) { console.warn("动画出错", e); finish(); }
     };
     requestAnimationFrame(step);
   });
