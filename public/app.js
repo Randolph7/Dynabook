@@ -109,6 +109,13 @@ function itemColor(it, snap) {
 }
 
 function drawItem(c, it, snap = false) {
+  if (!it.off && !it.faint) return drawItemRaw(c, it, snap);
+  c.save();
+  if (it.off) c.translate(it.off[0], it.off[1]);
+  if (it.faint) c.globalAlpha = 0.3;
+  try { drawItemRaw(c, it, snap); } finally { c.restore(); }
+}
+function drawItemRaw(c, it, snap) {
   const color = itemColor(it, snap);
   if (it.t === "text") return drawText(c, it, color);
   if (it.t === "fill") return drawFill(c, it, color, snap);
@@ -219,14 +226,14 @@ function drawPaper(c) {
 function renderBase() {
   bctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
   drawPaper(bctx);
-  for (const it of page().items) if (it.prog === undefined) drawItem(bctx, it);
+  for (const it of page().items) if (it.prog === undefined && !it.moving) drawItem(bctx, it);
   present();
 }
 function present() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(base, 0, 0);
   ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
-  for (const it of page().items) if (it.prog !== undefined) drawItem(ctx, it);
+  for (const it of page().items) if (it.prog !== undefined || it.moving) drawItem(ctx, it);
   if (live) drawItem(ctx, live);
 }
 let presentQueued = false;
@@ -508,13 +515,13 @@ const MSG = {
     blank: "（空白页）", at: "范围", yourText: "你写的文字", yourDrawing: "你画的图形", ghostTag: "[建议墨迹] ",
     newInk: "学习者新写画的笔迹（截图中红色）", oldInk: "学习者之前的笔迹", strokes: "笔", loop: "封闭图形", line: "线条", blankLine: "空线/下划线（可能是留给答案的空位）",
     lowest: (y) => `- 已占用内容最低到 y≈${y}，其下方为空白`,
-    suggested: "（给出建议墨迹）", drew: (s) => `（画了一幅图：${s}）`, holdTag: "正在画的插图（还没画完，位置已占用）", accepted: "学习者接受了建议墨迹", dismissed: "学习者忽略了建议墨迹",
+    suggested: "（给出建议墨迹）", drew: (s) => `（画了一幅图：${s}）`, holdTag: "正在画的插图（还没画完，位置已占用）", accepted: "学习者接受了建议墨迹", moved: (s) => `（让「${s}」动了起来，路上留下了残影）`, dismissed: "学习者忽略了建议墨迹",
   },
   en: {
     blank: "(blank page)", at: "box", yourText: "Your text", yourDrawing: "Your drawing", ghostTag: "[suggestion] ",
     newInk: "Learner's NEW ink (red in the screenshot)", oldInk: "Learner's earlier ink", strokes: "strokes", loop: "closed shape", line: "line", blankLine: "blank line / underline (maybe a gap left for the answer)",
     lowest: (y) => `- Content reaches down to y≈${y}; everything below is blank`,
-    suggested: "(offered suggestion ink) ", drew: (s) => `(drew a picture: ${s})`, holdTag: "Illustration being drawn (not finished; space reserved)", accepted: "Learner accepted the suggestion ink", dismissed: "Learner dismissed the suggestion ink",
+    suggested: "(offered suggestion ink) ", drew: (s) => `(drew a picture: ${s})`, holdTag: "Illustration being drawn (not finished; space reserved)", accepted: "Learner accepted the suggestion ink", moved: (s) => `(animated "${s}", leaving a faint trail)`, dismissed: "Learner dismissed the suggestion ink",
   },
 };
 const M = () => MSG[nb?.lang === "en" ? "en" : "zh"];
@@ -754,8 +761,15 @@ function fillItems(op, ghost, gid) {
 }
 
 // 按 id 找页面上已画的对象（中心和外框）
+// 同一页上 id 重名时（比如后面又画了一个 apple），用最近画的那一个
+function namedItems(name, pg = page()) {
+  const its = pg.items.filter((i) => (i.name === name || i.uref === name) && !i.faint);
+  if (!its.length) return its;
+  const last = its[its.length - 1];
+  return last.oid ? its.filter((i) => i.oid === last.oid) : its.filter((i) => i === last);
+}
 function findNamed(name) {
-  const its = page().items.filter((i) => i.name === name || i.uref === name);
+  const its = namedItems(name);
   if (!its.length) return null;
   const b = unionBox(its.map(bboxOf));
   return { cx: b[0] + b[2] / 2, cy: b[1] + b[3] / 2, rx: b[2] / 2, ry: b[3] / 2 };
@@ -804,6 +818,115 @@ function placeByRelation(op) {
     }
   }
   return op;
+}
+
+// 让一个对象动起来（学习者画的图形也可以，用 u1 这样的编号）：
+//   {"op":"move","id":"apple","to":"ground"}            直线落下，碰到 ground 就停；落体自动越落越快
+//   {"op":"move","id":"apple","to":[600,1200]}          移到某点
+//   {"op":"move","id":"moon","along":"earth","turns":0.25}  绕 earth 的中心转 1/4 圈（正数逆时针）
+//   {"op":"move","id":"ball","path":"M ... "}           沿路径的形状走（从对象当前位置出发）
+// 路上按相同的时间间隔留下淡淡的残影（频闪照片），动完留在新位置；紧挨着的短标注跟着一起走
+async function moveObject(op, pg) {
+  const id = String(op.id || "");
+  const its = namedItems(id, pg).filter((i) => i.t !== "hold");
+  if (!its.length) return false;
+  const b = unionBox(its.map(bboxOf));
+  const near = [b[0] - 25, b[1] - 25, b[2] + 50, b[3] + 50];
+  const labels = pg.items.filter((i) => i.t === "text" && i.who === "ai" && i.size <= 30 && [...i.text].length <= 20 && overlaps(bboxOf(i), near));
+  const c0 = [b[0] + b[2] / 2, b[1] + b[3] / 2], rad = Math.max(b[2], b[3]) / 2;
+  const lim = (dx, dy) => [Math.max(20 - b[0], Math.min(W - 20 - b[0] - b[2], dx)), Math.max(20 - b[1], Math.min(H - 20 - b[1] - b[3], dy))];
+  let pos, ease = (f) => f;
+  if (typeof op.along === "string") {
+    const c = findNamed(op.along);
+    if (!c) return false;
+    const R = Math.hypot(c0[0] - c.cx, c0[1] - c.cy), a0 = Math.atan2(-(c0[1] - c.cy), c0[0] - c.cx);
+    const turns = Math.max(-3, Math.min(3, Number(op.turns) || 0.25));
+    pos = (f) => { const a = a0 + turns * 2 * Math.PI * f; return [c.cx + R * Math.cos(a) - c0[0], c.cy - R * Math.sin(a) - c0[1]]; };
+  } else if (op.path) {
+    const P = samplePath(String(op.path), 4).flat();
+    if (P.length < 2) return false;
+    const acc = [0];
+    for (let i = 1; i < P.length; i++) acc.push(acc[i - 1] + Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]));
+    const L = acc[acc.length - 1] || 1;
+    pos = (f) => { const d = f * L; let i = acc.findIndex((a) => a >= d); if (i < 1) i = i < 0 ? P.length - 1 : 1; return lim(P[i][0] - P[0][0], P[i][1] - P[0][1]); };
+  } else {
+    let dir = [0, 1], dist = H - 40 - (b[1] + b[3]);
+    if (Array.isArray(op.to)) {
+      const t = [Number(op.to[0]) || 0, Number(op.to[1]) || 0];
+      dist = Math.hypot(t[0] - c0[0], t[1] - c0[1]);
+      dir = dist ? [(t[0] - c0[0]) / dist, (t[1] - c0[1]) / dist] : [0, 1];
+    } else if (typeof op.to === "string") {
+      const tgt = namedItems(op.to, pg).filter((i) => i.pts);
+      if (tgt.length) {
+        const tb = unionBox(tgt.map(bboxOf)), flatT = tb[3] < 60 || tb[3] < tb[2] * 0.25;
+        const pts = tgt.flatMap((i) => i.pts);
+        if (flatT) {
+          // 地面这类扁平目标：竖直落到它的高度（取正下方那段的高度；地面没画到正下方也照样落到同一高度）
+          const under = pts.filter((p) => Math.abs(p[0] - c0[0]) <= rad);
+          const top = Math.min(...(under.length ? under : pts).map((p) => p[1]));
+          dist = Math.max(0, top - (b[1] + b[3]) - 2);
+        } else {
+          const dx = tb[0] + tb[2] / 2 - c0[0], dy = tb[1] + tb[3] / 2 - c0[1], d0 = Math.hypot(dx, dy) || 1;
+          dir = [dx / d0, dy / d0];
+          const hit = (d) => { const x = c0[0] + dir[0] * d, y = c0[1] + dir[1] * d; return pts.some((p) => Math.hypot(p[0] - x, p[1] - y) < rad + 3); };
+          let d = 0;
+          while (d < 1600 && hit(d)) d += 3;          // 起点就贴着目标时先离开
+          while (d < 1600 && !hit(d + 3)) d += 3;
+          dist = d;
+        }
+      }
+    }
+    pos = (f) => lim(dir[0] * dist * f, dir[1] * dist * f);
+    ease = (f) => f * f;                           // 落体：越落越快
+  }
+  if (op.fall === true) ease = (f) => f * f; else if (op.fall === false) ease = (f) => f;
+  const movers = [...its, ...labels];
+  // 走过的总路程：决定默认时长和残影个数（路程短时少留几个，免得叠成一团）
+  let travel = 0;
+  for (let k = 1; k <= 40; k++) { const a = pos(ease((k - 1) / 40)), c = pos(ease(k / 40)); travel += Math.hypot(c[0] - a[0], c[1] - a[1]); }
+  const dur = Math.max(500, Math.min(5000, (Number(op.dur) || (op.along ? 2.5 : 0.5 + Math.sqrt(travel) / 25)) * 1000));
+  const fitTrail = Math.max(2, Math.floor(travel / Math.max(20, rad * 1.6)));
+  const nTrail = op.trail === false ? 0 : Math.max(0, Math.min(10, fitTrail, Math.round(Number(op.trail) || 5)));
+  const trailOid = uid(), tLabel = `${its[0].label || id}·trail`;
+  let next = 0;
+  const ghostAt = (tf) => {
+    const [dx, dy] = pos(ease(tf));
+    for (const i of its) if (i.t === "stroke") pg.items.push({ id: uid(), t: "stroke", who: "ai", pts: i.pts.map((p) => [p[0] + dx, p[1] + dy, p[2]]), w: i.w, faint: true, oid: trailOid, label: tLabel, turn: curTurn, created: Date.now() });
+  };
+  movers.forEach((i) => { i.moving = true; i.off = [0, 0]; });
+  renderBase();
+  await new Promise((resolve) => {
+    const t0 = performance.now();
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(guard);
+      while (next < nTrail) ghostAt(next++ / nTrail);
+      const [dx, dy] = pos(ease(1));
+      for (const i of movers) {
+        if (i.t === "text") { i.x += dx; i.y += dy; }
+        else { i.pts = i.pts.map((p) => [p[0] + dx, p[1] + dy, p[2]]); if (i.polys) i.polys = i.polys.map((poly) => poly.map((p) => [p[0] + dx, p[1] + dy])); }
+        delete i.moving; delete i.off;
+      }
+      if (nb && page() === pg) renderBase();
+      resolve();
+    };
+    const guard = setTimeout(finish, dur + 300);
+    const step = (now) => {
+      if (done) return;
+      const f = Math.min(1, (now - t0) / dur);
+      let added = false;
+      while (next < nTrail && next / nTrail <= f) { ghostAt(next++ / nTrail); added = true; }
+      if (f >= 1) return finish();
+      const off = pos(ease(f));
+      movers.forEach((i) => (i.off = off));
+      if (nb && page() === pg) added ? renderBase() : present();
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  return true;
 }
 
 function strokesFromEllipse(op, ghost, gid) {
@@ -967,6 +1090,11 @@ async function execOp(op) {
       nb.log.push({ who: "ai", text: M().suggested + texts.join(" "), at: Date.now() });
       for (const sub of op.items || []) await drawOpItems(sub, target, true, gid, 1.6);
       updateGhostBar();
+      return;
+    }
+    case "move": {
+      const target = page(), it = target.items.find((i) => i.name === op.id || i.uref === op.id);
+      if (await moveObject(op, target)) nb.log.push({ who: "ai", text: M().moved(it?.label || op.id), at: Date.now() });
       return;
     }
     case "newpage":

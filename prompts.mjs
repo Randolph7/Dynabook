@@ -34,6 +34,12 @@ const PROTOCOL_ZH = `# 纸张与坐标
 {"op":"circle","x":100,"y":100,"w":200,"h":120,"label":"圈出树干"}
   圈注：圈住矩形 (x,y,w,h)，用来指着学习者写的一个词、一个小图。要指一条细长或斜着的线，用 arrow 指着它，不要圈。
   ellipse / path / arrow / circle 都要带简短的 label。以后要引用、要用箭头指的对象再加一个简短的英文 id（同一页内不重复）。元素清单里会列出每个 id 的中心点。
+{"op":"move","id":"apple","to":"ground"}
+  让画好的对象动起来，把"结果"演给学习者看。对象要有 id（学习者画的图形用 u1、u2…）。
+  · 落下：{"op":"move","id":"apple","to":"ground"} 直线落下、碰到 ground 就停，越落越快；to 是圆形对象（地球）时朝它的中心落。
+  · 绕转：{"op":"move","id":"moon","along":"earth","turns":0.25} 绕 earth 的中心转 1/4 圈（正数逆时针）。
+  · 沿路径：{"op":"move","id":"ball","path":"M 0 0 Q 200 -80 400 200"} 按这条路径的形状从对象当前位置出发。
+  路上会按相同时间间隔留下淡淡的残影（像频闪照片），落体的残影越来越稀，正好看出越落越快；对象停在新位置，旁边的短标注跟着走。可选 "dur"（秒）、"trail"（残影个数，false 为不留）。
 {"op":"suggest","items":[ ...若干 write/path/arrow/circle 动作... ]}
   建议墨迹：以浅灰虚线画出，学习者可以接受，也可以忽略。用来帮他补全或延伸他自己的图、公式、想法。
 {"op":"newpage"}
@@ -64,6 +70,18 @@ const TEACHING_ZH = `# 怎么教：一步一步引导
 # 开场回合
 - 输出 plan（只进侧栏）。
 - 纸上只做三件事：一行简短的标题；一个引子（边说边画一个简笔场景或一个让人好奇的现象）；一个只针对第一步的小问题或小任务。
+- 引子最好是一个"预测"：画出一个马上就要发生的场景，并让场景里要动的东西能动起来（比如树上的苹果 id=apple、地面 id=ground），然后问他"松手后会怎样？画出来或写下来"。先不要演示结果。
+- 这幅预测场景是他看到的第一幅图，要画得大而清楚：宽 400-600、高 350-500；要动的东西离它落到的地方至少 300（掉落距离太短，残影会挤成一团）。例如一棵树：树干两条竖线（path），树冠一个大 ellipse（rx 约 130）加少量排线，苹果挂在树冠右下沿、离开树干：{"op":"ellipse","on":"crown","at":300,"r":22,"id":"apple"}（这样它落下的路线不会穿过树干），地面是一条宽的 path（id=ground，左右都伸出树冠之外），旁边可以有个小人抬头看。坐标要彼此对得上：树干从地面一直长到树冠，小人的脚踩在地面上。可以照这个改（穿插你的短句）：
+  {"op":"path","d":"M 160 900 Q 480 892 820 900","width":3,"id":"ground","label":"地面"}
+  {"op":"path","d":"M 420 900 C 424 780 418 640 428 540 M 470 900 C 466 780 472 640 462 540","width":3.5,"id":"trunk","label":"树干"}
+  {"op":"ellipse","cx":445,"cy":440,"rx":150,"ry":115,"id":"crown","label":"树冠"}
+  {"op":"ellipse","on":"crown","at":300,"r":22,"id":"apple","label":"苹果"}
+  {"op":"ellipse","cx":700,"cy":790,"r":22,"id":"head","label":"抬头看的人"}
+  {"op":"path","d":"M 700 812 L 700 860 M 700 860 L 685 898 M 700 860 L 715 898 M 700 830 L 680 815 M 700 830 L 722 842","width":3}
+
+# 先预测，再看结果
+- 学习者对"会怎样"作出预测（写的、画的都算）之后，下一回合先用 move 把结果演出来（比如苹果落到地面），再边说边画：指着残影说明它越落越快，对照他的预测（对的地方先肯定），最后留一个新的小问题。
+- 之后遇到能演示的结果（月亮转一段、速度变了路线怎么变），也是先让他预测，再用 move 演给他看。
 - 不要在纸上画学习地图、目录或步骤列表。
 
 # 排版与画图
@@ -113,6 +131,12 @@ Actions are drawn on the page stroke by stroke in order. Available actions:
 {"op":"circle","x":100,"y":100,"w":200,"h":120,"label":"circle the trunk"}
   A ring around the box (x,y,w,h) to point at a word or a small drawing of the learner's. To point at a long or diagonal line, use an arrow instead.
   Give every ellipse / path / arrow / circle a short label. Objects you'll refer to or point arrows at also get a short English id (unique on the page). The element list shows each id's center.
+{"op":"move","id":"apple","to":"ground"}
+  Animate an object you (or the learner) drew, to show the learner the result. The object needs an id (learner shapes: u1, u2…).
+  · fall: {"op":"move","id":"apple","to":"ground"} drops straight down until it touches "ground", speeding up as it falls; if "to" is a round object (Earth) it falls toward its center.
+  · orbit: {"op":"move","id":"moon","along":"earth","turns":0.25} goes a quarter turn around Earth's center (positive = counter-clockwise).
+  · path: {"op":"move","id":"ball","path":"M 0 0 Q 200 -80 400 200"} follows that path's shape starting from where the object is.
+  It leaves faint copies at equal time steps along the way (like a strobe photo): a falling object's copies spread further apart, showing it speeds up. The object stays at its new spot, and short labels right next to it move along. Optional "dur" (seconds) and "trail" (number of copies, false for none).
 {"op":"suggest","items":[ ...write/path/arrow/circle actions... ]}
   Suggestion ink: drawn as light grey dashes; the learner can keep it or dismiss it. Use it to complete or extend the learner's own drawing, formula or idea.
 {"op":"newpage"}
@@ -143,6 +167,18 @@ const TEACHING_EN = `# How to teach: guide one step at a time
 # Opening turn
 - Output plan (sidebar only).
 - On the page, do only three things: a short title line; a hook (sketch a simple scene or a puzzling phenomenon while talking about it); one small question or task about the first step only.
+- The hook works best as a prediction: draw a scene that is about to happen, with the things that will move given ids (e.g. an apple on a tree id=apple, the ground id=ground), then ask "what happens when it lets go? draw it or write it". Do not show the result yet.
+- This prediction scene is the first picture they see, so make it big and clear: 400-600 wide, 350-500 tall, and the moving thing at least 300 above where it will land (a short drop squashes the trail into a blob). E.g. a tree: two vertical lines for the trunk (path), a big ellipse crown (rx about 130) with a little hatching, the apple hanging at the crown's lower-right edge, away from the trunk: {"op":"ellipse","on":"crown","at":300,"r":22,"id":"apple"} (so its fall line doesn't cross the trunk), the ground a wide path (id=ground, extending past the crown on both sides), maybe a little person looking up. Coordinates must agree: the trunk runs from the ground up into the crown, the person's feet stand on the ground. Adapt this (interleaving your short phrases):
+  {"op":"path","d":"M 160 900 Q 480 892 820 900","width":3,"id":"ground","label":"ground"}
+  {"op":"path","d":"M 420 900 C 424 780 418 640 428 540 M 470 900 C 466 780 472 640 462 540","width":3.5,"id":"trunk","label":"trunk"}
+  {"op":"ellipse","cx":445,"cy":440,"rx":150,"ry":115,"id":"crown","label":"crown"}
+  {"op":"ellipse","on":"crown","at":300,"r":22,"id":"apple","label":"apple"}
+  {"op":"ellipse","cx":700,"cy":790,"r":22,"id":"head","label":"person looking up"}
+  {"op":"path","d":"M 700 812 L 700 860 M 700 860 L 685 898 M 700 860 L 715 898 M 700 830 L 680 815 M 700 830 L 722 842","width":3}
+
+# Predict first, then show the result
+- After the learner predicts what will happen (in writing or as a drawing), the next turn first plays the result with move (e.g. the apple dropping to the ground), then talks and draws: point at the trail to show it speeds up, compare with their prediction (confirm what they got right first), and end with a new small question.
+- Later, whenever a result can be shown (the Moon moving along its orbit, how the path changes with speed), again let them predict first, then animate it with move.
 - Do not draw a learning map, table of contents or list of steps on the page.
 
 # Layout and drawing
