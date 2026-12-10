@@ -21,6 +21,8 @@ button { font: inherit; cursor: pointer; }
 .shelf-head .sub { margin: 0; color: var(--muted); }
 .shelf-actions { margin-left: auto; display: flex; gap: 8px; }
 .warn { margin: 18px 0 0; padding: 10px 14px; background: #fff3cd; border: 1px solid #e8d48a; border-radius: 6px; }
+.warn.mock { background: #fde2e2; border-color: #e7a3a3; }
+.mock-tag { background: #c0392b; color: #fff; font-size: 12px; padding: 2px 8px; border-radius: 10px; margin-left: 6px; }
 .books { display: flex; flex-wrap: wrap; gap: 26px; margin-top: 32px; }
 .book {
   width: 190px; height: 250px; border: none; border-radius: 4px 12px 12px 4px; padding: 20px 16px 16px 26px;

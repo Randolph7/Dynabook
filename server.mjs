@@ -187,7 +187,7 @@ async function handleApi(req, res, url) {
       const P = providerOf(cfg, id);
       return [id, { label: P.label, model: P.model, baseURL: P.baseURL, hasKey: hasCredentials(cfg, id), defaultModel: PROVIDERS[id].model, defaultBaseURL: PROVIDERS[id].baseURL }];
     }));
-    return sendJson(res, 200, { provider: cfg.provider, hasKey: hasCredentials(cfg), effort: cfg.effort, providers });
+    return sendJson(res, 200, { provider: cfg.provider, hasKey: hasCredentials(cfg), effort: cfg.effort, providers, mock: MOCK });
   }
   if (p === "/api/config" && m === "POST") {
     const body = await readBody(req);
@@ -387,6 +387,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, "127.0.0.1", () => {
   const url = `http://localhost:${PORT}`;
   console.log(`Dynabook 已启动：${url}`);
+  if (MOCK) console.log("⚠ 演示模式（--mock）：不会调用模型，只回放固定内容。要用真实模型请去掉 --mock 重新启动。");
   if (process.argv.includes("--open") && process.platform === "win32") {
     // 用 Edge 的应用模式打开，看起来像独立桌面程序
     exec(`start "" msedge --app=${url} --window-size=1400,1000`, (err) => { if (err) exec(`start "" ${url}`); });

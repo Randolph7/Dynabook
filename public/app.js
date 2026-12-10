@@ -611,7 +611,8 @@ function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNo
 // ---------------- 书架 ----------------
 async function loadShelf() {
   cfg = await api("/api/config");
-  $("#keyWarn").classList.toggle("hidden", cfg.hasKey);
+  $("#mockWarn").classList.toggle("hidden", !cfg.mock);
+  $("#keyWarn").classList.toggle("hidden", cfg.hasKey || cfg.mock);
   const list = await api("/api/notebooks");
   const books = $("#books");
   books.querySelectorAll(".book:not(.book-new)").forEach((b) => b.remove());
@@ -641,11 +642,13 @@ async function openNotebook(id) {
   $("#shelf").classList.add("hidden");
   $("#notebook").classList.remove("hidden");
   $("#nbTitle").textContent = nb.title;
+  if (cfg.mock) $("#nbTitle").insertAdjacentHTML("beforeend", '<span class="mock-tag">演示模式</span>');
   $("#seeView").innerHTML = "";
   nb.log.filter((e) => e.who === "see").slice(-8).forEach((e) => addSee(e.text));
   renderPlan();
   setTool("pen");
-  setStatus(cfg.hasKey ? "就绪" : "还没有配置 API Key", cfg.hasKey ? "" : "err");
+  if (cfg.mock) setStatus("演示模式：不会调用模型", "err");
+  else setStatus(cfg.hasKey ? "就绪" : "还没有配置 API Key", cfg.hasKey ? "" : "err");
   resize();
   goPage(nb.pageIndex || 0);
   if (!nb.log.length && !nb.pages.some((p) => p.items.length)) aiTurn("start");
