@@ -6,7 +6,7 @@ const FONT_ZH = 'KaiTi, STKaiti, "楷体", "Kaiti SC", serif';
 const FONT_EN = '"Segoe Print", "Ink Free", "Comic Sans MS", "Chalkboard SE", cursive';   // 圆润、偏卡通的手写体
 const hasCJK = (s) => /[　-鿿＀-￯]/.test(s);
 const fontFor = (text) => (hasCJK(text) ? FONT_ZH : FONT_EN);
-const COLORS = { user: "#1a1a1a", ai: "#1f3a8a", ghost: "rgba(110,110,110,.8)", lasso: "#e07b00" };
+const COLORS = { user: "#1a1a1a", ai: "#1b1b1b", ghost: "rgba(110,110,110,.8)", lasso: "#e07b00" };
 // AI 可用的点缀色：柔和的墨水色，墨水屏上也能分出深浅
 const PALETTE = { ink: "#1f3a8a", black: "#2a2a2a", red: "#c8423b", orange: "#d9822b", yellow: "#e9b949", green: "#3f8f5a", brown: "#8a5a3c", sky: "#4a90c8", purple: "#7a4fa0", gray: "#8a8a8a", pink: "#e07a9a" };
 const colorOf = (name) => PALETTE[String(name || "").toLowerCase()] || null;
@@ -104,7 +104,7 @@ function itemColor(it, snap) {
   }
   if (it.ghost) return COLORS.ghost;
   if (it.kind === "lasso") return COLORS.lasso;
-  if (it.who === "ai") return colorOf(it.color) || COLORS.ai;
+  if (it.who === "ai") return COLORS.ai;   // 纯黑白：模型给的颜色一律忽略
   return COLORS.user;
 }
 
@@ -434,7 +434,7 @@ function describeElements() {
     const tag = first.ghost ? L.ghostTag : "";
     if (first.t === "hold") out.push(`- ${L.holdTag}「${first.label}」${L.at} ${box(unionBox(group.map(bboxOf)))}`);
     else if (first.t === "text") out.push(`- ${tag}${L.yourText}「${first.text.replace(/\n/g, " ").slice(0, 40)}」${L.at} ${box(b)}`);
-    else out.push(`- ${tag}${L.yourDrawing}${first.label ? `「${first.label}」` : ""} ${L.at} ${box(b)}`);
+    else out.push(`- ${tag}${L.yourDrawing}${first.label ? `「${first.label}」` : ""}${first.name ? ` id=${first.name} center=[${Math.round(b[0] + b[2] / 2)},${Math.round(b[1] + b[3] / 2)}]` : ""} ${L.at} ${box(b)}`);
   }
   const seen = nb.lastSeenAt || 0;
   const ink = items.filter((i) => i.who === "user" && i.kind === "ink");
@@ -460,10 +460,10 @@ function findSpot(box, pg, skip) {
 
 // 写字前找空位：和页面上已有内容（含学习者笔迹）重叠就挪到最近的空白处
 function placeText(it, pg) {
-  // 本回合 AI 自己画的线条不算障碍：标注就该贴着图写；别的文字、学习者笔迹、之前的内容都要避开
+  // 小字号的标注（≤28）可以贴着本回合自己画的图写；正文仍然要避开所有线条；别的文字、学习者笔迹、之前的内容都要避开
   // 扁平的笔画（下划线、留空的横线）也不算：字就是要写在线上的，比如帮学习者补完公式的空位
   const flat = (i) => i.t === "stroke" && bboxOf(i)[3] < 14 && bboxOf(i)[2] > 40;
-  const obstacles = pg.items.filter((i) => i.id !== it.id && i.kind !== "lasso" && !flat(i) && !(i.who === "ai" && i.t === "stroke" && i.turn === it.turn)).map(bboxOf);
+  const obstacles = pg.items.filter((i) => i.id !== it.id && i.kind !== "lasso" && !flat(i) && !(it.size <= 28 && i.who === "ai" && i.t === "stroke" && i.turn === it.turn)).map(bboxOf);
   const fits = () => {
     const b = bboxOf(it);
     return b[1] >= 20 && b[1] + b[3] <= H - 20 && b[0] + b[2] <= W - 20 && !obstacles.some((o) => overlaps(b, o, 12));
@@ -471,7 +471,10 @@ function placeText(it, pg) {
   if (fits()) return;
   const x0 = it.x, y0 = it.y, w0 = it.w;
   const tries = [];
-  for (let d = 16; d <= H; d += 16) tries.push([x0, y0 + d], [x0, y0 - d]);   // 先在同一列上下找最近的空位
+  // 先在同一列找：优先往下（保持阅读顺序），往上的代价算 3 倍
+  const col = [];
+  for (let d = 16; d <= H; d += 16) col.push([d, [x0, y0 + d]], [d * 3, [x0, y0 - d]]);
+  col.sort((p, q) => p[0] - q[0]).forEach(([, t]) => tries.push(t));
   for (let y = 80; y <= H; y += 16) tries.push([60, y]);                        // 再试左边距那一列
   for (const [x, y] of tries) {
     if (y < 20 || y > H - 40) continue;
@@ -678,9 +681,10 @@ function strokeItem(pts, w, ghost, gid, color) {
   return { id: uid(), t: "stroke", who: "ai", kind: "ink", pts, w, ghost, gid, color, turn: curTurn, created: Date.now() };
 }
 
-function strokesFromPath(d, width, ghost, gid, color) {
+function strokesFromPath(d, width, ghost, gid, color, dashed) {
   const w = Math.max(0.8, Math.min(12, Number(width) || 3));
-  return samplePath(d).map((pts) => strokeItem(humanize(pts), w, ghost, gid, color));
+  const subs = samplePath(d);
+  return (dashed ? subs.flatMap((p) => dashify(p)) : subs).map((pts) => strokeItem(humanize(pts), w, ghost, gid, color));
 }
 
 // 排线阴影：在闭合区域内画一组斜线（每条单独一笔，略带抖动），像铅笔素描的阴影
@@ -712,24 +716,85 @@ function hatchStrokes(polys, angle = 45, gap = 9, ghost, gid, color) {
   return out.slice(0, 220);
 }
 
+const ellipseD = (op) => { const cx = +op.cx || 0, cy = +op.cy || 0, rx = +(op.rx ?? op.r) || 40, ry = +(op.ry ?? op.r) || rx; return `M ${cx - rx} ${cy} A ${rx} ${ry} 0 1 0 ${cx + rx} ${cy} A ${rx} ${ry} 0 1 0 ${cx - rx} ${cy} Z`; };
 function fillItems(op, ghost, gid) {
   const polys = samplePath(String(op.d), 6).filter((p) => p.length >= 3);
   if (!polys.length) return [];
   const color = op.fillColor || op.color;
   if (op.fill === "hatch") return hatchStrokes(polys, op.angle ?? 45, op.gap, ghost, gid, color);
-  if (op.fill === "wash" || op.fill === "solid") {
+  if (op.fill === "solid") {
     return [{ id: uid(), t: "fill", who: "ai", kind: "ink", polys, pts: polys.flat(), solid: op.fill === "solid", ghost, gid, turn: curTurn, color: color || (op.fill === "wash" ? "sky" : "ink"), created: Date.now() }];
   }
   return [];
 }
 
+// 按 id 找页面上已画的对象（中心和外框）
+function findNamed(name) {
+  const its = page().items.filter((i) => i.name === name);
+  if (!its.length) return null;
+  const b = unionBox(its.map(bboxOf));
+  return { cx: b[0] + b[2] / 2, cy: b[1] + b[3] / 2, rx: b[2] / 2, ry: b[3] / 2 };
+}
+// 箭头端点：可以是坐标，也可以是对象 id。是 id 时，箭头停在对象的边缘外一点（不戳进去）
+function resolveEnds(from, to) {
+  const pt = (v) => (Array.isArray(v) ? { x: Number(v[0]) || 0, y: Number(v[1]) || 0 } : null);
+  const obj = (v) => (typeof v === "string" ? findNamed(v) : null);
+  const A = pt(from), B = pt(to), oa = obj(from), ob = obj(to);
+  if ((!A && !oa) || (!B && !ob)) return null;   // 端点找不到（id 写错了）：不画，免得箭头从角落里飞出来
+  let a = A || (oa ? { x: oa.cx, y: oa.cy } : { x: 0, y: 0 });
+  let b = B || (ob ? { x: ob.cx, y: ob.cy } : { x: 0, y: 0 });
+  const edge = (o, p, q) => {   // 从 o 的中心朝 q 方向，走到椭圆边缘外 8
+    const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1, ux = dx / d, uy = dy / d;
+    const r = 1 / Math.sqrt((ux / (o.rx + 8)) ** 2 + (uy / (o.ry + 8)) ** 2);
+    return { x: p.x + ux * r, y: p.y + uy * r };
+  };
+  const a0 = a, b0 = b;
+  if (oa) a = edge(oa, a0, b0);
+  if (ob) b = edge(ob, b0, a0);
+  return [a, b];
+}
+// 虚线：把一条线按长度切成一段一段
+function dashify(pts, on = 16, off = 11) {
+  const out = []; let cur = [], s = 0;
+  for (let i = 0; i < pts.length; i++) {
+    if (i) s += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    if (s % (on + off) < on) cur.push(pts[i]); else if (cur.length) { out.push(cur); cur = []; }
+  }
+  if (cur.length) out.push(cur);
+  return out.filter((p) => p.length > 1);
+}
+function strokesFromEllipse(op, ghost, gid) {
+  const cx = Number(op.cx) || 0, cy = Number(op.cy) || 0, rx = Math.max(2, Number(op.rx ?? op.r) || 40), ry = Math.max(2, Number(op.ry ?? op.r) || rx);
+  const pts = [], a0 = -2.2 + Math.random() * 0.6, over = op.dashed ? 0 : 0.18;
+  const step = Math.min(0.05, 4 / Math.max(rx, ry));
+  for (let t = 0; t <= Math.PI * 2 + over; t += step) {
+    const k = 1 + 0.025 * Math.sin(t * 1.5 + a0);   // 手画的圆：不是完美的圆，首尾略错开
+    pts.push([cx + rx * k * Math.cos(a0 + t), cy + ry * k * Math.sin(a0 + t)]);
+  }
+  const w = Math.max(0.8, Math.min(12, Number(op.width) || 3));
+  const parts = op.dashed ? dashify(pts) : [pts];
+  return parts.map((p) => strokeItem(humanize(p, 0.6), w, ghost, gid));
+}
+
 function strokesFromArrow(op, ghost, gid) {
-  const [x1, y1] = op.from || [0, 0], [x2, y2] = op.to || [0, 0];
+  // 切线箭头：{"from":"moon","tangent":"earth","dir":"ccw","len":150} —— 方向由程序按几何算准
+  if (op.tangent && typeof op.from === "string") {
+    const m = findNamed(op.from), c = findNamed(String(op.tangent));
+    if (!m || !c) return [];
+    const rx = m.cx - c.cx, ry = m.cy - c.cy, d = Math.hypot(rx, ry) || 1;
+    const s = op.dir === "cw" ? 1 : -1, ux = (-ry / d) * s, uy = (rx / d) * s;   // 屏幕坐标 y 向下：ccw 为逆时针
+    const L = Math.max(30, Math.min(600, Number(op.len) || 150)), r0 = Math.max(m.rx, m.ry) + 6;
+    op = { ...op, from: [m.cx + ux * r0, m.cy + uy * r0], to: [m.cx + ux * (r0 + L), m.cy + uy * (r0 + L)] };
+  }
+  const ends = resolveEnds(op.from, op.to);
+  if (!ends) return [];
+  const [A, B] = ends;
+  const x1 = A.x, y1 = A.y, x2 = B.x, y2 = B.y;
   const a = Math.atan2(y2 - y1, x2 - x1), hl = 18;
   const l = [x2 - hl * Math.cos(a - 0.45), y2 - hl * Math.sin(a - 0.45)];
   const r = [x2 - hl * Math.cos(a + 0.45), y2 - hl * Math.sin(a + 0.45)];
   return [
-    ...strokesFromPath(`M ${x1} ${y1} L ${x2} ${y2}`, op.width || 3, ghost, gid, op.color),
+    ...strokesFromPath(`M ${x1} ${y1} L ${x2} ${y2}`, op.width || 3, ghost, gid, op.color, op.dashed),
     ...strokesFromPath(`M ${l[0]} ${l[1]} L ${x2} ${y2} L ${r[0]} ${r[1]}`, op.width || 3, ghost, gid, op.color),
   ];
 }
@@ -787,15 +852,17 @@ function opToItems(op, ghost, gid) {
     case "path":
       if (!op.d) { items = []; break; }
       // 先上色（淡彩/实心/排线），再勾线：轮廓压在颜色上面，更像先铺色后描边的漫画
-      items = [...(op.fill ? fillItems(op, ghost, gid) : []), ...(op.outline === false ? [] : strokesFromPath(String(op.d), op.width, ghost, gid, op.color))];
+      items = [...(op.fill ? fillItems(op, ghost, gid) : []), ...(op.outline === false ? [] : strokesFromPath(String(op.d), op.width, ghost, gid, op.color, op.dashed))];
       break;
     case "arrow": items = strokesFromArrow(op, ghost, gid); break;
+    case "ellipse": items = [...(op.fill ? fillItems({ ...op, d: ellipseD(op) }, ghost, gid) : []), ...strokesFromEllipse(op, ghost, gid)]; break;
     case "circle": items = strokesFromCircle({ x: clampX(op.x), y: clampY(op.y), w: Number(op.w) || 100, h: Number(op.h) || 60, width: op.width, color: op.color }, ghost, gid); break;
     default: items = [];
   }
   // 同一个指令画出的笔画属于同一个"对象"，带上模型给的标签，方便它下回合引用
   const oid = uid(), label = typeof op.label === "string" ? op.label.slice(0, 40) : undefined;
-  for (const it of items) { it.oid = oid; if (label) it.label = label; }
+  const name = typeof op.id === "string" ? op.id.slice(0, 30) : undefined;
+  for (const it of items) { it.oid = oid; if (label) it.label = label; if (name) it.name = name; }
   return items;
 }
 
@@ -813,7 +880,7 @@ async function execOp(op) {
       if (op.text && !/^(开场|opening)$/i.test(op.text.trim())) { nb.log.push({ who: "see", text: op.text, at: Date.now() }); addSee(op.text); }
       setStatus(t("stWriting"), "busy");
       return;
-    case "write": case "path": case "arrow": case "circle": {
+    case "write": case "path": case "arrow": case "circle": case "ellipse": {
       if (op.op === "write" && op.text) nb.log.push({ who: "ai", text: op.text, at: Date.now() });
       await drawOpItems(op, page(), false);
       return;
@@ -1047,6 +1114,7 @@ const openSettings = async () => {
   $("#provider").value = cfg.provider;
   $("#langSel").value = cfg.lang;
   $("#effort").value = cfg.effort;
+  $("#speed").value = cfg.speed || "fast";
   fillProviderFields(cfg.provider);
   $("#dlgSettings").showModal();
 };
@@ -1057,7 +1125,7 @@ $("#dlgSettings").addEventListener("close", async () => {
   if ($("#dlgSettings").returnValue !== "save") return;
   const provider = $("#provider").value;
   await api("/api/config", { method: "POST", body: {
-    lang: $("#langSel").value, provider, apiKey: $("#apiKey").value, model: $("#modelName").value.trim(), effort: $("#effort").value,
+    lang: $("#langSel").value, provider, apiKey: $("#apiKey").value, model: $("#modelName").value.trim(), effort: $("#effort").value, speed: $("#speed").value,
     ...(provider === "minimax" ? { baseURL: $("#baseURL").value.trim() } : {}),
   } });
   loadShelf();
@@ -1160,6 +1228,12 @@ if (new URLSearchParams(location.search).has("dev")) {
       const hold = { id: uid(), t: "hold", who: "ai", kind: "hold", label: "test", pts: [[x, y], [x + w, y + h]] };
       page().items.push(hold);
       return paintIllustration(ill, page(), hold, x, y, "test");
+    },
+    // 把一段老师输出（JSON Lines）在新的一页上重放，用来比较不同模型的画面
+    async replay(jsonl) {
+      this.newPage();
+      for (const op of jsonl.split("\n").map(parseOp).filter(Boolean)) if (op.op !== "plan" && op.op !== "progress") await execOp(op);
+      return "done";
     },
     idle,
     elements: () => describeElements(),

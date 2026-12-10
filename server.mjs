@@ -21,10 +21,11 @@ fs.mkdirSync(NB_DIR, { recursive: true });
 // ---------- 配置 ----------
 // 两家都走 Anthropic Messages 协议：MiniMax 提供 Anthropic 兼容接口，所以同一个 SDK 换 baseURL 即可
 const PROVIDERS = {
-  minimax: { label: "MiniMax", baseURL: "https://api.minimax.io/anthropic", model: "MiniMax-M4", envKey: "MINIMAX_API_KEY" },
+  // fastModel：「实时」模式下每回合用的快模型（M4 每回合要先思考 25-40 秒；M3 不带思考，约 1-3 秒就开始动笔，看图也准，画得没有 M4 精细）
+  minimax: { label: "MiniMax", baseURL: "https://api.minimax.io/anthropic", model: "MiniMax-M4", fastModel: "MiniMax-M3", envKey: "MINIMAX_API_KEY" },
   anthropic: { label: "Anthropic Claude", baseURL: "", model: "claude-opus-5-5", envKey: "ANTHROPIC_API_KEY" },
 };
-const DEFAULT_CONFIG = { provider: "minimax", effort: "low", lang: "zh", keys: {}, models: {}, baseURLs: {} };
+const DEFAULT_CONFIG = { provider: "minimax", effort: "low", speed: "fast", lang: "zh", keys: {}, models: {}, baseURLs: {} };
 const langOf = (x) => (x === "en" ? "en" : "zh");
 function loadConfig() {
   const raw = readJson(CONFIG_FILE, {});
@@ -33,6 +34,7 @@ function loadConfig() {
   delete cfg.apiKey; delete cfg.model;
   if (!PROVIDERS[cfg.provider]) cfg.provider = "minimax";
   cfg.lang = langOf(cfg.lang);
+  if (!["fast", "deep"].includes(cfg.speed)) cfg.speed = "fast";
   return cfg;
 }
 function saveConfig(cfg) { writeJson(CONFIG_FILE, cfg); }
@@ -116,8 +118,10 @@ function apiErrorMessage(e, cfg) {
 // MiniMax：思考常开，支持 output_config.effort；不发 betas / fallbacks / cache_control（文档未列出，它自己会自动做前缀缓存）。
 // Anthropic：Opus 5.5 思考常开，用 effort 控制深度；开启服务端拒答回退；系统提示词打缓存标记。
 // quick：要快的调用（插画）。MiniMax 用 thinking.budget_tokens 限制思考长度（实测 70s → 25s，画质相当）；Claude 用低 effort。
-function buildRequest(cfg, { system, messages, max_tokens = 16000, format, quick = false }) {
+// live：每回合的教学请求。「实时」模式下换成快模型（若该服务商有）
+function buildRequest(cfg, { system, messages, max_tokens = 16000, format, quick = false, live = false }) {
   const P = providerOf(cfg);
+  if (live && cfg.speed === "fast" && PROVIDERS[P.id].fastModel) P.model = PROVIDERS[P.id].fastModel;
   const client = getClient(cfg);
   if (P.id === "anthropic") {
     return {
@@ -184,13 +188,14 @@ async function handleApi(req, res, url) {
       const P = providerOf(cfg, id);
       return [id, { label: P.label, model: P.model, baseURL: P.baseURL, hasKey: hasCredentials(cfg, id), defaultModel: PROVIDERS[id].model, defaultBaseURL: PROVIDERS[id].baseURL }];
     }));
-    return sendJson(res, 200, { provider: cfg.provider, hasKey: hasCredentials(cfg), effort: cfg.effort, lang: cfg.lang, providers, mock: MOCK });
+    return sendJson(res, 200, { provider: cfg.provider, hasKey: hasCredentials(cfg), effort: cfg.effort, speed: cfg.speed, lang: cfg.lang, providers, mock: MOCK });
   }
   if (p === "/api/config" && m === "POST") {
     const body = await readBody(req);
     const cfg = loadConfig();
     if (PROVIDERS[body.provider]) cfg.provider = body.provider;
     if (body.lang) cfg.lang = langOf(body.lang);
+    if (["fast", "deep"].includes(body.speed)) cfg.speed = body.speed;
     const id = cfg.provider;
     if (typeof body.apiKey === "string" && body.apiKey.trim()) cfg.keys[id] = body.apiKey.trim();
     if (["low", "medium", "high"].includes(body.effort)) cfg.effort = body.effort;
@@ -292,10 +297,13 @@ async function aiTurn(req, res) {
   let stream;
   res.on("close", () => { if (!res.writableEnded) stream?.abort(); });
   try {
-    const { api, params } = buildRequest(cfg, { system: SYSTEM[lang], messages: [{ role: "user", content }] });
+    const { api, params } = buildRequest(cfg, { system: SYSTEM[lang], messages: [{ role: "user", content }], live: true });
+    if (process.env.DYNA_DUMP) fs.writeFileSync(process.env.DYNA_DUMP, JSON.stringify(params));   // 调试：保存最近一次请求
+    const t0 = Date.now(); let tFirst = 0;
     stream = api.stream(params);
-    stream.on("text", (t) => send("delta", { t }));
+    stream.on("text", (t) => { if (!tFirst) tFirst = Date.now() - t0; send("delta", { t }); });
     const msg = await stream.finalMessage();
+    console.log(`[turn] ${params.model} ${body.trigger} first=${(tFirst / 1000).toFixed(1)}s total=${((Date.now() - t0) / 1000).toFixed(1)}s out=${msg.usage?.output_tokens} think=${msg.usage?.output_tokens_details?.thinking_tokens}`);
     if (msg.stop_reason === "refusal") send("error", { message: ERR[cfg.lang].refusal });
     else if (msg.stop_reason === "max_tokens") send("error", { message: ERR[cfg.lang].truncated });
     send("done", { stop: msg.stop_reason, model: msg.model, usage: msg.usage });
@@ -348,9 +356,16 @@ const MOCK_SCRIPT = {
     start: [
       { op: "see", text: "开场" },
       { op: "plan", title: "万有引力", nodes: [{ id: "n1", name: "苹果为什么会掉", status: "doing" }, { id: "n2", name: "月亮为什么不掉", status: "todo" }, { id: "n3", name: "牛顿大炮", status: "todo" }, { id: "n4", name: "平方反比", status: "todo" }] },
-      { op: "write", text: "万有引力", x: 80, y: 60, size: 48, w: 600 },
-      { op: "draw", subject: "牛顿坐在苹果树下，一个苹果正掉下来", x: 60, y: 150, w: 560, h: 560, label: "牛顿与苹果树" },
-      { op: "write", text: "1666 年，一个苹果掉了下来。\n你觉得它为什么往下掉，而不是往上飞？写一个词就行。", x: 660, y: 300, size: 32, w: 460 },
+      {"op":"write","text":"万有引力","x":80,"y":60,"size":48,"w":700},
+      {"op":"path","d":"M 80 700 Q 300 690 560 702","width":3,"id":"ground","label":"地面"},
+      {"op":"path","d":"M 200 700 C 205 620 200 560 212 500 M 248 700 C 242 620 246 560 238 500","width":3.5,"label":"树干"},
+      {"op":"write","text":"1666 年，一棵苹果树。","x":600,"y":250,"size":32,"w":520},
+      {"op":"path","d":"M 210 505 C 130 520 100 440 150 410 C 120 350 190 300 240 330 C 280 280 360 320 340 380 C 400 400 380 480 320 480 C 300 520 240 520 210 505 Z","width":3.5,"fill":"hatch","angle":35,"gap":13,"label":"树冠"},
+      {"op":"ellipse","cx":420,"cy":470,"r":20,"id":"apple","label":"苹果"},
+      {"op":"path","d":"M 420 450 q 3 -12 10 -16","width":2,"label":"苹果柄"},
+      {"op":"write","text":"一个苹果掉了下来——","x":600,"y":330,"size":32,"w":520},
+      {"op":"arrow","from":"apple","to":[420,660],"dashed":true,"label":"下落"},
+      {"op":"write","text":"它为什么往下掉，\n而不是往上飞？写一个词就行。","x":600,"y":430,"size":32,"w":520},
     ],
     reply: [
       { op: "see", text: "学习者画了一些笔迹（演示模式）" },
@@ -362,9 +377,16 @@ const MOCK_SCRIPT = {
     start: [
       { op: "see", text: "opening" },
       { op: "plan", title: "Gravity", nodes: [{ id: "n1", name: "Why the apple falls", status: "doing" }, { id: "n2", name: "Why the Moon doesn't", status: "todo" }, { id: "n3", name: "Newton's cannon", status: "todo" }, { id: "n4", name: "The inverse square", status: "todo" }] },
-      { op: "write", text: "Gravity", x: 80, y: 60, size: 52, w: 600 },
-      { op: "draw", subject: "Newton sitting under an apple tree as an apple falls", x: 60, y: 150, w: 560, h: 560, label: "Newton and the apple tree" },
-      { op: "write", text: "1666. An apple drops.\nWhy does it fall down, not up? One word is enough!", x: 660, y: 300, size: 34, w: 460 },
+      {"op":"write","text":"Gravity","x":80,"y":60,"size":48,"w":700},
+      {"op":"path","d":"M 80 700 Q 300 690 560 702","width":3,"id":"ground","label":"ground"},
+      {"op":"path","d":"M 200 700 C 205 620 200 560 212 500 M 248 700 C 242 620 246 560 238 500","width":3.5,"label":"trunk"},
+      {"op":"write","text":"1666. An apple tree.","x":600,"y":250,"size":32,"w":520},
+      {"op":"path","d":"M 210 505 C 130 520 100 440 150 410 C 120 350 190 300 240 330 C 280 280 360 320 340 380 C 400 400 380 480 320 480 C 300 520 240 520 210 505 Z","width":3.5,"fill":"hatch","angle":35,"gap":13,"label":"tree crown"},
+      {"op":"ellipse","cx":420,"cy":470,"r":20,"id":"apple","label":"apple"},
+      {"op":"path","d":"M 420 450 q 3 -12 10 -16","width":2,"label":"stem"},
+      {"op":"write","text":"An apple drops —","x":600,"y":330,"size":32,"w":520},
+      {"op":"arrow","from":"apple","to":[420,660],"dashed":true,"label":"falling"},
+      {"op":"write","text":"Why down, not up?\nOne word is enough!","x":600,"y":430,"size":32,"w":520},
     ],
     reply: [
       { op: "see", text: "The learner drew something (demo mode)" },
