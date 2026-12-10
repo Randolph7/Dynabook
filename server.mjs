@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { exec } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
-import { SYSTEM, REFLECT, CTX, ERR } from "./prompts.mjs";
+import { SYSTEM, REFLECT, CTX, ERR, ILLUSTRATOR, ILLUSTRATOR_USER } from "./prompts.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, "public");
@@ -115,7 +115,8 @@ function apiErrorMessage(e, cfg) {
 // 按服务商拼请求，并返回对应的 messages 接口。
 // MiniMax：思考常开，支持 output_config.effort；不发 betas / fallbacks / cache_control（文档未列出，它自己会自动做前缀缓存）。
 // Anthropic：Opus 5.5 思考常开，用 effort 控制深度；开启服务端拒答回退；系统提示词打缓存标记。
-function buildRequest(cfg, { system, messages, max_tokens = 16000, format }) {
+// quick：要快的调用（插画）。MiniMax 用 thinking.budget_tokens 限制思考长度（实测 70s → 25s，画质相当）；Claude 用低 effort。
+function buildRequest(cfg, { system, messages, max_tokens = 16000, format, quick = false }) {
   const P = providerOf(cfg);
   const client = getClient(cfg);
   if (P.id === "anthropic") {
@@ -125,13 +126,13 @@ function buildRequest(cfg, { system, messages, max_tokens = 16000, format }) {
         model: P.model, max_tokens, messages,
         system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
         betas: ["server-side-fallback-2026-07-01"], fallbacks: "default",
-        output_config: { effort: cfg.effort, ...(format ? { format } : {}) },
+        output_config: { effort: quick ? "low" : cfg.effort, ...(format ? { format } : {}) },
       },
     };
   }
   return {
     api: client.messages,
-    params: { model: P.model, max_tokens, messages, system, output_config: { effort: cfg.effort } },
+    params: { model: P.model, max_tokens, messages, system, output_config: { effort: cfg.effort }, ...(quick ? { thinking: { type: "enabled", budget_tokens: 1024 } } : {}) },
   };
 }
 
@@ -157,7 +158,9 @@ function buildTurnContext(nb, profile, body) {
     for (const n of nb.plan.nodes) lines.push(`${mark[n.status] || "○"} ${n.id} ${n.name} (${n.status})`);
   } else lines.push(C.noPlan);
   lines.push("", C.log);
-  const log = (nb.log || []).slice(-20);
+  // 按字数从新往旧取记录（约 6000 字），而不是固定条数：一个回合会写好几条，固定 20 条只够记住最近 4 轮
+  const log = [];
+  for (let i = (nb.log || []).length - 1, n = 0; i >= 0 && n < 6000; i--) { log.unshift(nb.log[i]); n += String(nb.log[i].text).length + 12; }
   if (!log.length) lines.push(C.none);
   for (const e of log) lines.push(`${C.who[e.who] || C.who.sys}: ${e.text}`);
   lines.push("", C.page(body.pageIndex + 1, nb.pages.length), body.elements || C.blank, "", C.turn);
@@ -262,6 +265,7 @@ async function handleApi(req, res, url) {
   }
 
   if (p === "/api/ai/turn" && m === "POST") return aiTurn(req, res);
+  if (p === "/api/ai/draw" && m === "POST") return aiDraw(req, res);
 
   throw httpError(404, "no such api");
 }
@@ -301,19 +305,52 @@ async function aiTurn(req, res) {
   res.end();
 }
 
+// ---------- 插画师：老师发出 draw 指令后，单独请模型画好这一幅图（流式返回 path） ----------
+async function aiDraw(req, res) {
+  const body = await readBody(req);
+  const nb = loadNotebook(body.notebookId);
+  const cfg = loadConfig();
+  const w = Math.round(Math.max(80, Math.min(1200, Number(body.w) || 500)));
+  const h = Math.round(Math.max(80, Math.min(1600, Number(body.h) || 400)));
+  const subject = String(body.subject || "").slice(0, 600);
+  res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", Connection: "keep-alive" });
+  const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  if (MOCK) return mockDraw(send, res);
+  const t0 = Date.now();
+  let stream;
+  res.on("close", () => { if (!res.writableEnded) stream?.abort(); });
+  try {
+    const { api, params } = buildRequest(cfg, { system: ILLUSTRATOR, messages: [{ role: "user", content: ILLUSTRATOR_USER(w, h, subject, nb.purpose) }], quick: true });
+    stream = api.stream(params);
+    stream.on("text", (t) => send("delta", { t }));
+    const msg = await stream.finalMessage();
+    const text = msg.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+    console.log(`[draw] ${((Date.now() - t0) / 1000).toFixed(1)}s stop=${msg.stop_reason} out=${msg.usage?.output_tokens} think=${msg.usage?.output_tokens_details?.thinking_tokens} lines=${text.split("\n").filter((l) => l.includes("\"op\"")).length} blocks=${msg.content.map((b) => b.type).join(",")}`);
+    if (msg.stop_reason === "refusal") send("error", { message: ERR[cfg.lang].refusal });
+    else if (!text.trim()) send("error", { message: `empty (${msg.stop_reason})` });
+    send("done", { stop: msg.stop_reason, usage: msg.usage });
+  } catch (e) {
+    if (!res.writableEnded) send("error", { message: apiErrorMessage(e, cfg) });
+  }
+  res.end();
+}
+
 // ---------- 演示模式（node server.mjs --mock）：不调用 API，回放固定指令，用来检查画板 ----------
 const MOCK = process.argv.includes("--mock");
+const MOCK_ART = [{"op":"frame","w":400,"h":400},{"op":"path","d":"M 10 342 Q 120 332 200 340 T 390 336","width":2.5},{"op":"path","d":"M 58 348 Q 120 332 205 346 Q 130 360 58 348 Z","fill":"hatch","angle":20,"gap":6,"outline":false},{"op":"path","d":"M 95 342 C 100 282 98 232 108 192 L 130 192 C 138 242 135 292 142 342 Z","fill":"wash","fillColor":"brown","outline":false},{"op":"path","d":"M 95 342 C 100 282 98 232 108 192","width":3.5,"color":"brown"},{"op":"path","d":"M 142 342 C 135 292 138 242 130 192","width":3.5,"color":"brown"},{"op":"path","d":"M 110 300 q 6 -10 4 -22 M 126 260 q -4 -8 -2 -18","width":1.3,"color":"brown"},{"op":"path","d":"M 40 190 C 10 170 20 120 55 115 C 50 70 100 45 135 70 C 165 40 220 60 215 100 C 250 110 250 160 220 180 C 210 210 150 215 120 200 C 95 215 55 210 40 190 Z","width":3.5,"fill":"wash","fillColor":"green"},{"op":"path","d":"M 70 150 q 10 -10 20 0 M 150 100 q 10 -10 20 0 M 110 125 q 8 -8 16 0 M 185 150 q 8 -8 16 0 M 60 180 q 8 -6 16 0","width":1.6,"color":"green"},{"op":"path","d":"M 160 205 C 190 200 215 190 222 178 L 228 190 C 210 205 180 212 160 210 Z","fill":"hatch","angle":-30,"gap":5,"outline":false},{"op":"path","d":"M 83 120 a 7 7 0 1 0 14 0 a 7 7 0 1 0 -14 0 Z","width":2,"color":"red","fill":"wash","fillColor":"red"},{"op":"path","d":"M 158 135 a 7 7 0 1 0 14 0 a 7 7 0 1 0 -14 0 Z","width":2,"color":"red","fill":"wash","fillColor":"red"},{"op":"path","d":"M 193 120 a 7 7 0 1 0 14 0 a 7 7 0 1 0 -14 0 Z","width":2,"color":"red","fill":"wash","fillColor":"red"},{"op":"path","d":"M 63 168 a 7 7 0 1 0 14 0 a 7 7 0 1 0 -14 0 Z","width":2,"color":"red","fill":"wash","fillColor":"red"},{"op":"path","d":"M 123 160 a 7 7 0 1 0 14 0 a 7 7 0 1 0 -14 0 Z","width":2,"color":"red","fill":"wash","fillColor":"red"},{"op":"path","d":"M 168 256 C 160 230 178 214 196 220 C 214 222 220 240 214 262 C 220 278 210 292 198 290 L 196 268 L 174 268 C 170 282 162 286 160 276 C 158 268 166 262 168 256 Z","width":2.5,"color":"brown","fill":"wash","fillColor":"brown"},{"op":"path","d":"M 176 248 C 176 236 196 234 198 248 C 199 262 190 269 186 269 C 180 269 175 260 176 248 Z","width":2.5,"fill":"wash","fillColor":"pink"},{"op":"path","d":"M 182.2 246 a 1.8 1.8 0 1 0 3.6 0 a 1.8 1.8 0 1 0 -3.6 0 Z M 190.2 245 a 1.8 1.8 0 1 0 3.6 0 a 1.8 1.8 0 1 0 -3.6 0 Z","width":1,"fill":"solid","fillColor":"black"},{"op":"path","d":"M 180 239 q 3 -4 7 -2 M 189 237 q 4 -3 7 0","width":1.5},{"op":"path","d":"M 185.4 259 a 2.6 2.6 0 1 0 5.2 0 a 2.6 2.6 0 1 0 -5.2 0 Z","width":1.5},{"op":"path","d":"M 172 271 C 158 286 157 312 165 332 L 215 332 C 221 306 216 284 201 271 Z","width":3,"fill":"wash","fillColor":"purple"},{"op":"path","d":"M 182 290 q 2 18 -2 36 M 200 286 q 6 10 6 22","width":1.5},{"op":"path","d":"M 206 322 C 232 318 252 322 264 328 L 264 340 L 208 341","width":3},{"op":"path","d":"M 262 327 q 15 -3 18 9 l -18 3 Z","width":2,"fill":"solid","fillColor":"black"},{"op":"path","d":"M 212 182 C 208 172 220 166 226 172 C 233 168 240 178 234 188 C 230 196 216 196 212 182 Z","width":2.5,"color":"red","fill":"wash","fillColor":"red"},{"op":"path","d":"M 223 172 q 1 -7 6 -9 M 226 165 q 6 -4 10 0","width":1.6,"color":"green"},{"op":"path","d":"M 206 150 l 0 12 M 222 144 l 0 14 M 238 150 l 0 12","width":1.2,"color":"gray"}];
+async function mockDraw(send, res) {
+  for (const op of MOCK_ART) { send("delta", { t: JSON.stringify(op) + "\n" }); await new Promise((r) => setTimeout(r, 40)); }
+  send("done", { stop: "end_turn" });
+  res.end();
+}
 const MOCK_SCRIPT = {
   zh: {
     start: [
       { op: "see", text: "开场" },
       { op: "plan", title: "万有引力", nodes: [{ id: "n1", name: "苹果为什么会掉", status: "doing" }, { id: "n2", name: "月亮为什么不掉", status: "todo" }, { id: "n3", name: "牛顿大炮", status: "todo" }, { id: "n4", name: "平方反比", status: "todo" }] },
       { op: "write", text: "万有引力", x: 80, y: 60, size: 48, w: 600 },
-      { op: "path", d: "M 200 520 Q 190 380 260 330 Q 330 300 360 380 Q 400 470 330 520 Z", label: "树冠" },
-      { op: "path", d: "M 280 520 L 285 700", label: "树干" },
-      { op: "circle", x: 560, y: 420, w: 40, h: 40, label: "苹果" },
-      { op: "arrow", from: [580, 470], to: [580, 640], label: "下落方向" },
-      { op: "write", text: "1666 年，一个苹果掉了下来。\n你觉得它为什么往下掉，而不是往上飞？写一个词就行。", x: 660, y: 440, size: 32, w: 460 },
+      { op: "draw", subject: "牛顿坐在苹果树下，一个苹果正掉下来", x: 60, y: 150, w: 560, h: 560, label: "牛顿与苹果树" },
+      { op: "write", text: "1666 年，一个苹果掉了下来。\n你觉得它为什么往下掉，而不是往上飞？写一个词就行。", x: 660, y: 300, size: 32, w: 460 },
     ],
     reply: [
       { op: "see", text: "学习者画了一些笔迹（演示模式）" },
@@ -326,11 +363,8 @@ const MOCK_SCRIPT = {
       { op: "see", text: "opening" },
       { op: "plan", title: "Gravity", nodes: [{ id: "n1", name: "Why the apple falls", status: "doing" }, { id: "n2", name: "Why the Moon doesn't", status: "todo" }, { id: "n3", name: "Newton's cannon", status: "todo" }, { id: "n4", name: "The inverse square", status: "todo" }] },
       { op: "write", text: "Gravity", x: 80, y: 60, size: 52, w: 600 },
-      { op: "path", d: "M 200 520 Q 190 380 260 330 Q 330 300 360 380 Q 400 470 330 520 Z", label: "tree crown" },
-      { op: "path", d: "M 280 520 L 285 700", label: "trunk" },
-      { op: "circle", x: 560, y: 420, w: 40, h: 40, label: "apple" },
-      { op: "arrow", from: [580, 470], to: [580, 640], label: "falling" },
-      { op: "write", text: "1666. An apple drops.\nWhy does it fall down, not up? One word is enough!", x: 660, y: 440, size: 34, w: 460 },
+      { op: "draw", subject: "Newton sitting under an apple tree as an apple falls", x: 60, y: 150, w: 560, h: 560, label: "Newton and the apple tree" },
+      { op: "write", text: "1666. An apple drops.\nWhy does it fall down, not up? One word is enough!", x: 660, y: 300, size: 34, w: 460 },
     ],
     reply: [
       { op: "see", text: "The learner drew something (demo mode)" },

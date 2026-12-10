@@ -7,6 +7,9 @@ const FONT_EN = '"Segoe Print", "Ink Free", "Comic Sans MS", "Chalkboard SE", cu
 const hasCJK = (s) => /[　-鿿＀-￯]/.test(s);
 const fontFor = (text) => (hasCJK(text) ? FONT_ZH : FONT_EN);
 const COLORS = { user: "#1a1a1a", ai: "#1f3a8a", ghost: "rgba(110,110,110,.8)", lasso: "#e07b00" };
+// AI 可用的点缀色：柔和的墨水色，墨水屏上也能分出深浅
+const PALETTE = { ink: "#1f3a8a", black: "#2a2a2a", red: "#c8423b", orange: "#d9822b", yellow: "#e9b949", green: "#3f8f5a", brown: "#8a5a3c", sky: "#4a90c8", purple: "#7a4fa0", gray: "#8a8a8a", pink: "#e07a9a" };
+const colorOf = (name) => PALETTE[String(name || "").toLowerCase()] || null;
 const SNAP = { userOld: "#000000", userNew: "#e00000", ai: "#1f4fd0", ghost: "#a8a8a8", lasso: "#ff8c00" };
 
 const $ = (s) => document.querySelector(s);
@@ -22,6 +25,8 @@ let penSeen = false;           // 用过手写笔后忽略手指触摸（防误�
 let busy = false;              // AI 回合进行中
 let idleTimer = null;
 let pendingLasso = null;
+let curTurn = 0;               // 当前 AI 回合的编号（同一回合画的东西互相可以重叠，比如图上的标注）
+let drawing = 0;               // 后台正在画的插图数
 let scale = 1, dpr = 1;
 const history = new Map();     // pageIndex -> {undo:[], redo:[]}
 
@@ -53,7 +58,8 @@ function layoutText(it) {
   let cur = { chars: [], xs: [], width: 0 };
   const push = () => { lines.push(cur); cur = { chars: [], xs: [], width: 0 }; };
   // 按"词"换行：英文单词（连同后面的空格）不拆开，汉字逐字可断
-  const tokens = it.text.match(/\n|[A-Za-z0-9'’.,;:!?()\-–—"“”%+=/²³·^]+\s*|\s+|[^\s]/g) || [];
+  // 中文标点不放在行首：把"字+后面的标点"当成一个整体
+  const tokens = it.text.match(/\n|[A-Za-z0-9'’.,;:!?()\-–—"“”%+=/²³·^]+[，。！？；：、）」』”…]*\s*|\s+|[^\s][，。！？；：、）」』”…—]*/g) || [];
   for (const tok of tokens) {
     if (tok === "\n") { push(); continue; }
     const chars = [...tok];
@@ -98,12 +104,15 @@ function itemColor(it, snap) {
   }
   if (it.ghost) return COLORS.ghost;
   if (it.kind === "lasso") return COLORS.lasso;
-  return it.who === "ai" ? COLORS.ai : COLORS.user;
+  if (it.who === "ai") return colorOf(it.color) || COLORS.ai;
+  return COLORS.user;
 }
 
 function drawItem(c, it, snap = false) {
   const color = itemColor(it, snap);
   if (it.t === "text") return drawText(c, it, color);
+  if (it.t === "fill") return drawFill(c, it, color, snap);
+  if (it.t === "hold") { if (!snap) drawHold(c, it); return; }
   const pts = it.pts;
   const n = it.prog === undefined ? pts.length : Math.min(pts.length, Math.floor(it.prog) + 1);
   if (!n) return;
@@ -131,6 +140,30 @@ function drawItem(c, it, snap = false) {
   }
   const last = pts[n - 1];
   c.beginPath(); c.moveTo(prev[0], prev[1]); c.lineTo(last[0], last[1]); c.stroke();
+  c.restore();
+}
+
+// 插图占位：淡铅笔虚线框 + 一行小字
+function drawHold(c, it) {
+  const [[x0, y0], [x1, y1]] = it.pts;
+  c.save();
+  c.strokeStyle = "rgba(120,120,120,.45)"; c.setLineDash([6, 8]); c.lineWidth = 1.5;
+  c.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  c.fillStyle = "rgba(110,110,110,.7)"; c.font = `26px ${FONT_EN}`; c.textBaseline = "middle"; c.textAlign = "center";
+  c.fillText("✎ " + t("sketching"), (x0 + x1) / 2, (y0 + y1) / 2);
+  c.restore();
+}
+
+// 淡彩 / 实心填色：多边形（可多块），动画时慢慢"晕开"
+function drawFill(c, it, color, snap) {
+  const total = it.pts.length;
+  const f = it.prog === undefined ? 1 : Math.min(1, it.prog / total);
+  c.save();
+  c.globalAlpha = (it.solid ? 0.9 : snap ? 0.25 : 0.32) * f * (it.ghost ? 0.5 : 1);
+  c.fillStyle = color;
+  c.beginPath();
+  for (const poly of it.polys) { c.moveTo(poly[0][0], poly[0][1]); for (const p of poly) c.lineTo(p[0], p[1]); c.closePath(); }
+  c.fill("evenodd");
   c.restore();
 }
 
@@ -297,7 +330,7 @@ window.addEventListener("blur", endStroke);
 function eraseAt([x, y]) {
   const r = 16 / Math.max(scale, 0.5);
   const hit = page().items.filter((it) => {
-    if (it.prog !== undefined) return false;
+    if (it.prog !== undefined || it.t === "hold") return false;
     if (it.t === "text") { const [bx, by, bw, bh] = bboxOf(it); return x >= bx && x <= bx + bw && y >= by && y <= by + bh; }
     return it.pts.some((p) => Math.abs(p[0] - x) < r && Math.abs(p[1] - y) < r);
   });
@@ -392,14 +425,15 @@ function describeElements() {
   const objs = new Map();
   for (const it of items) {
     if (it.who !== "ai") continue;
-    const k = it.oid || (it.t === "text" ? it.id : "legacy-drawing");
+    const k = it.oid || (it.t === "text" || it.t === "hold" ? it.id : "legacy-drawing");
     if (!objs.has(k)) objs.set(k, []);
     objs.get(k).push(it);
   }
   for (const group of [...objs.values()].slice(-30)) {
     const first = group[0], b = unionBox(group.map(bboxOf));
     const tag = first.ghost ? L.ghostTag : "";
-    if (first.t === "text") out.push(`- ${tag}${L.yourText}「${first.text.replace(/\n/g, " ").slice(0, 40)}」${L.at} ${box(b)}`);
+    if (first.t === "hold") out.push(`- ${L.holdTag}「${first.label}」${L.at} ${box(unionBox(group.map(bboxOf)))}`);
+    else if (first.t === "text") out.push(`- ${tag}${L.yourText}「${first.text.replace(/\n/g, " ").slice(0, 40)}」${L.at} ${box(b)}`);
     else out.push(`- ${tag}${L.yourDrawing}${first.label ? `「${first.label}」` : ""} ${L.at} ${box(b)}`);
   }
   const seen = nb.lastSeenAt || 0;
@@ -413,9 +447,23 @@ function describeElements() {
   return out.join("\n");
 }
 
+// 给一块 [x,y,w,h] 找不和已有内容重叠的位置（先同一列上下找，再试别的列）
+function findSpot(box, pg, skip) {
+  const obstacles = pg.items.filter((i) => i !== skip && i.kind !== "lasso").map(bboxOf);
+  const [x0, y0, w, h] = box;
+  const ok = (x, y) => y >= 20 && y + h <= H - 20 && x >= 20 && x + w <= W - 20 && !obstacles.some((o) => overlaps([x, y, w, h], o, 14));
+  if (ok(x0, y0)) return [x0, y0];
+  for (let d = 16; d <= H; d += 16) { if (ok(x0, y0 + d)) return [x0, y0 + d]; if (ok(x0, y0 - d)) return [x0, y0 - d]; }
+  for (const x of [60, W - 60 - w, (W - w) / 2]) for (let y = 80; y <= H - h; y += 16) if (ok(x, y)) return [x, y];
+  return null;
+}
+
 // 写字前找空位：和页面上已有内容（含学习者笔迹）重叠就挪到最近的空白处
 function placeText(it, pg) {
-  const obstacles = pg.items.filter((i) => i.id !== it.id && i.kind !== "lasso").map(bboxOf);
+  // 本回合 AI 自己画的线条不算障碍：标注就该贴着图写；别的文字、学习者笔迹、之前的内容都要避开
+  // 扁平的笔画（下划线、留空的横线）也不算：字就是要写在线上的，比如帮学习者补完公式的空位
+  const flat = (i) => i.t === "stroke" && bboxOf(i)[3] < 14 && bboxOf(i)[2] > 40;
+  const obstacles = pg.items.filter((i) => i.id !== it.id && i.kind !== "lasso" && !flat(i) && !(i.who === "ai" && i.t === "stroke" && i.turn === it.turn)).map(bboxOf);
   const fits = () => {
     const b = bboxOf(it);
     return b[1] >= 20 && b[1] + b[3] <= H - 20 && b[0] + b[2] <= W - 20 && !obstacles.some((o) => overlaps(b, o, 12));
@@ -439,16 +487,97 @@ const MSG = {
     blank: "（空白页）", at: "范围", yourText: "你写的文字", yourDrawing: "你画的图形", ghostTag: "[建议墨迹] ",
     newInk: "学习者新写画的笔迹（截图中红色）", oldInk: "学习者之前的笔迹", strokes: "笔",
     lowest: (y) => `- 已占用内容最低到 y≈${y}，其下方为空白`,
-    suggested: "（给出建议墨迹）", accepted: "学习者接受了建议墨迹", dismissed: "学习者忽略了建议墨迹",
+    suggested: "（给出建议墨迹）", drew: (s) => `（画了一幅图：${s}）`, holdTag: "正在画的插图（还没画完，位置已占用）", accepted: "学习者接受了建议墨迹", dismissed: "学习者忽略了建议墨迹",
   },
   en: {
     blank: "(blank page)", at: "box", yourText: "Your text", yourDrawing: "Your drawing", ghostTag: "[suggestion] ",
     newInk: "Learner's NEW ink (red in the screenshot)", oldInk: "Learner's earlier ink", strokes: "strokes",
     lowest: (y) => `- Content reaches down to y≈${y}; everything below is blank`,
-    suggested: "(offered suggestion ink) ", accepted: "Learner accepted the suggestion ink", dismissed: "Learner dismissed the suggestion ink",
+    suggested: "(offered suggestion ink) ", drew: (s) => `(drew a picture: ${s})`, holdTag: "Illustration being drawn (not finished; space reserved)", accepted: "Learner accepted the suggestion ink", dismissed: "Learner dismissed the suggestion ink",
   },
 };
 const M = () => MSG[nb?.lang === "en" ? "en" : "zh"];
+
+// ---------------- 流式读取 ----------------
+// 读 SSE 流，把 delta 拼成一行一行交给 onLine
+async function readLines(res, onLine) {
+  if (!res.ok || !res.body) throw new Error(t("stNoServer", res.status));
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let sse = "", buf = "", failed = null;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    sse += dec.decode(value, { stream: true });
+    let k;
+    while ((k = sse.indexOf("\n\n")) >= 0) {
+      const block = sse.slice(0, k); sse = sse.slice(k + 2);
+      const ev = /^event: (.*)$/m.exec(block)?.[1];
+      const data = JSON.parse(/^data: (.*)$/m.exec(block)?.[1] || "{}");
+      if (ev === "delta") {
+        buf += data.t;
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) { onLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
+      } else if (ev === "error") failed = data.message;
+    }
+  }
+  onLine(buf);
+  return failed;
+}
+const parseOp = (line) => {
+  line = line.trim().replace(/^```(json)?/, "").trim();
+  if (!line.startsWith("{")) return null;
+  try { return JSON.parse(line); } catch { console.warn("无法解析的行", line); return null; }
+};
+
+// 插画师：teacher 输出 draw 指令后立刻开始请求（和老师的输出并行），执行到它时边收边画
+function startIllustration(op) {
+  const q = [], wake = [];
+  const st = { done: false, error: null };
+  const push = (x) => { q.push(x); wake.splice(0).forEach((r) => r()); };
+  const w = Math.max(80, Math.min(W - 40, Number(op.w) || 500)), h = Math.max(80, Math.min(H - 40, Number(op.h) || 400));
+  const ctl = new AbortController();
+  const timer = setTimeout(() => { if (!q.length && !st.got) { st.error = t("drawSlow"); ctl.abort(); } }, 90000);   // 90 秒还没第一笔就放弃
+  fetch("/api/ai/draw", { method: "POST", signal: ctl.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ notebookId: nb.id, subject: String(op.subject || op.label || ""), w, h }) })
+    .then((res) => readLines(res, (line) => { const o = parseOp(line); if (o) { st.got = true; push(o); } }))
+    .then((err) => { st.error ||= err; }, (e) => { st.error ||= e.message; })
+    .finally(() => { clearTimeout(timer); st.done = true; wake.splice(0).forEach((r) => r()); });
+  return {
+    w, h, st,
+    async next() {
+      for (;;) {
+        if (q.length) return q.shift();
+        if (st.done) return null;
+        await new Promise((r) => wake.push(r));
+      }
+    },
+  };
+}
+
+async function paintIllustration(ill, target, hold, x, y, label) {
+  drawing++;
+  const oid = uid();
+  let k = 1, n = 0;   // 插画师可以声明自己的画框（frame），按比例缩放进盒子
+  try {
+    for (let sub; (sub = await ill.next()); ) {
+      if (sub.op === "frame") { k = Math.min(ill.w / (Number(sub.w) || ill.w), ill.h / (Number(sub.h) || ill.h)); continue; }
+      if (sub.op !== "path" || !sub.d) continue;
+      for (const it of opToItems({ ...sub, width: (Number(sub.width) || 3) * k }, false)) {
+        const mv = (p) => { p[0] = x + p[0] * k; p[1] = y + p[1] * k; };
+        (it.polys || [it.pts]).forEach((poly) => poly.forEach(mv));
+        if (it.polys) it.pts = it.polys.flat();
+        it.oid = oid; it.label = label;
+        await animateItem(it, target, it.w < 1.5 ? 5 : 1.8);
+        n++;
+      }
+    }
+  } finally {
+    target.items = target.items.filter((i) => i !== hold);
+    drawing--;
+    if (nb && nb.pages.includes(target)) { renderBase(); scheduleSave(); }
+    if (ill.st.error || !n) setStatus(t("drawFailed", ill.st.error || "?"), "err");
+    else if (!busy && !drawing) setStatus(t("stYourTurn"));
+  }
+}
 
 // ---------------- AI 回合 ----------------
 async function aiTurn(trigger) {
@@ -458,14 +587,15 @@ async function aiTurn(trigger) {
   const lasso = trigger === "lasso" ? pendingLasso : null;
   pendingLasso = null;
   const turnStart = Date.now();
+  curTurn = turnStart;
   setStatus(trigger === "start" ? t("stOpening") : t("stLooking"), "busy");
   let chain = Promise.resolve();
   const enqueue = (op) => { chain = chain.then(() => execOp(op)).catch((e) => console.warn("op failed", op, e)); };
-  let textBuf = "";
   const handleLine = (line) => {
-    line = line.trim().replace(/^```(json)?/, "").trim();
-    if (!line.startsWith("{")) return;
-    try { enqueue(JSON.parse(line)); } catch { console.warn("无法解析的行", line); }
+    const op = parseOp(line);
+    if (!op) return;
+    if (op.op === "draw") op._ill = startIllustration(op);
+    enqueue(op);
   };
   let failed = null;
   try {
@@ -476,33 +606,14 @@ async function aiTurn(trigger) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ notebookId: nb.id, pageIndex: nb.pageIndex, trigger, lasso, image, elements }),
     });
-    if (!res.ok || !res.body) throw new Error(t("stNoServer", res.status));
-    const reader = res.body.getReader(), dec = new TextDecoder();
-    let sse = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      sse += dec.decode(value, { stream: true });
-      let k;
-      while ((k = sse.indexOf("\n\n")) >= 0) {
-        const block = sse.slice(0, k); sse = sse.slice(k + 2);
-        const ev = /^event: (.*)$/m.exec(block)?.[1];
-        const data = JSON.parse(/^data: (.*)$/m.exec(block)?.[1] || "{}");
-        if (ev === "delta") {
-          textBuf += data.t;
-          let i;
-          while ((i = textBuf.indexOf("\n")) >= 0) { handleLine(textBuf.slice(0, i)); textBuf = textBuf.slice(i + 1); }
-        } else if (ev === "error") failed = data.message;
-      }
-    }
-    handleLine(textBuf);
+    failed = await readLines(res, handleLine);
     await chain;
   } catch (e) {
     failed = e.message;
   }
   nb.lastSeenAt = turnStart;
   busy = false;
-  if (failed) setStatus(failed, "err"); else setStatus(t("stYourTurn"));
+  if (failed) setStatus(failed, "err"); else setStatus(drawing ? t("stDrawing") : t("stYourTurn"));
   renderBase();
   scheduleSave();
   if (hasNewUserInk()) armIdle(IDLE_MS);
@@ -521,37 +632,105 @@ function makeText(op, ghost, gid) {
   const size = Math.max(16, Math.min(80, Number(op.size) || 34));
   const x = clampX(op.x ?? 80), y = clampY(op.y ?? 80);
   const w = Math.max(size * 2, Math.min(W - x - 30, Number(op.w) || 500));
-  return { id: uid(), t: "text", who: "ai", text: String(op.text ?? ""), x, y, w, size, ghost, gid, created: Date.now() };
+  return { id: uid(), t: "text", who: "ai", text: String(op.text ?? ""), x, y, w, size, ghost, gid, color: op.color, turn: curTurn, created: Date.now() };
 }
 
 // 把 SVG path 采样成点序列；遇到 M 跳转就断开成多笔
 const sampler = $("#samplerPath");
-function strokesFromPath(d, width, ghost, gid) {
+function samplePath(d, step = 3) {
   sampler.setAttribute("d", d);
   let len;
   try { len = sampler.getTotalLength(); } catch { return []; }
-  if (!len || !isFinite(len)) return [];
-  const step = 3, strokes = [];
-  let cur = [], prev = null, k = 0;
-  for (let s = 0; s <= len; s += step) {
-    const p = sampler.getPointAtLength(s);
-    if (prev && Math.hypot(p.x - prev.x, p.y - prev.y) > step * 3) { if (cur.length) strokes.push(cur); cur = []; }
-    const pr = 0.5 + 0.15 * Math.sin(k++ / 9);  // 轻微的压感变化，更像手写
-    cur.push([p.x + (Math.random() - 0.5) * 0.6, p.y + (Math.random() - 0.5) * 0.6, pr]);
+  if (!len || !isFinite(len) || len > 40000) return [];
+  const subs = [];
+  let cur = [], prev = null;
+  for (let s = 0; s <= len + 0.01; s += step) {
+    const p = sampler.getPointAtLength(Math.min(s, len));
+    if (prev && Math.hypot(p.x - prev.x, p.y - prev.y) > step * 3) { if (cur.length) subs.push(cur); cur = []; }
+    cur.push([p.x, p.y]);
     prev = p;
   }
-  if (cur.length) strokes.push(cur);
-  const w = Math.max(1, Math.min(10, Number(width) || 3));
-  return strokes.map((pts) => ({ id: uid(), t: "stroke", who: "ai", kind: "ink", pts, w, ghost, gid, created: Date.now() }));
+  if (cur.length) subs.push(cur);
+  return subs;
 }
+
+// 把一条"完美"的线变成手画的线：沿法线方向的低频轻微抖动 + 起笔渐粗、收笔渐细
+function humanize(pts, amp = 1) {
+  const n = pts.length;
+  if (n < 3) return pts.map(([x, y]) => [x, y, 0.5]);
+  let L = 0; const acc = [0];
+  for (let i = 1; i < n; i++) { L += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); acc.push(L); }
+  const A = amp * Math.min(1.8, 0.4 + L / 260);
+  const l1 = 70 + Math.random() * 60, l2 = 23 + Math.random() * 14, f1 = Math.random() * 6.28, f2 = Math.random() * 6.28;
+  const base = 0.5 + Math.random() * 0.12;
+  return pts.map(([x, y], i) => {
+    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(n - 1, i + 1)];
+    const dx = b[0] - a[0], dy = b[1] - a[1], dl = Math.hypot(dx, dy) || 1;
+    const s = acc[i];
+    const off = A * (0.75 * Math.sin(s / l1 + f1) + 0.25 * Math.sin(s / l2 + f2));
+    const ramp = Math.min(1, s / 16, (L - s) / 22);
+    const p = 0.18 + (base + 0.08 * Math.sin(s / 40) - 0.18) * Math.max(0, ramp);
+    return [x - (dy / dl) * off, y + (dx / dl) * off, p];
+  });
+}
+
+function strokeItem(pts, w, ghost, gid, color) {
+  return { id: uid(), t: "stroke", who: "ai", kind: "ink", pts, w, ghost, gid, color, turn: curTurn, created: Date.now() };
+}
+
+function strokesFromPath(d, width, ghost, gid, color) {
+  const w = Math.max(0.8, Math.min(12, Number(width) || 3));
+  return samplePath(d).map((pts) => strokeItem(humanize(pts), w, ghost, gid, color));
+}
+
+// 排线阴影：在闭合区域内画一组斜线（每条单独一笔，略带抖动），像铅笔素描的阴影
+function hatchStrokes(polys, angle = 45, gap = 9, ghost, gid, color) {
+  const rad = (angle * Math.PI) / 180, ca = Math.cos(rad), sa = Math.sin(rad);
+  const rot = ([x, y]) => [x * ca + y * sa, -x * sa + y * ca];      // 转到"排线方向是水平"的坐标系
+  const inv = ([u, v]) => [u * ca - v * sa, u * sa + v * ca];
+  const rp = polys.map((p) => p.map(rot));
+  const vs = rp.flat().map((p) => p[1]);
+  const v0 = Math.min(...vs), v1 = Math.max(...vs);
+  const out = [];
+  gap = Math.max(5, Math.min(30, Number(gap) || 9));
+  for (let v = v0 + gap / 2; v < v1; v += gap) {
+    const xs = [];
+    for (const poly of rp) for (let i = 0; i < poly.length; i++) {
+      const p = poly[i], q = poly[(i + 1) % poly.length];
+      if ((p[1] <= v) !== (q[1] <= v)) xs.push(p[0] + ((v - p[1]) / (q[1] - p[1])) * (q[0] - p[0]));
+    }
+    xs.sort((m, n) => m - n);
+    for (let i = 0; i + 1 < xs.length; i += 2) {
+      const ua = xs[i] + 2, ub = xs[i + 1] - 2;
+      if (ub - ua < 4) continue;
+      const seg = [];
+      for (let u = ua; u <= ub; u += 4) seg.push(inv([u, v + (Math.random() - 0.5) * 1.2]));
+      seg.push(inv([ub, v]));
+      out.push(strokeItem(humanize(seg, 0.4), 1.3, ghost, gid, color));
+    }
+  }
+  return out.slice(0, 220);
+}
+
+function fillItems(op, ghost, gid) {
+  const polys = samplePath(String(op.d), 6).filter((p) => p.length >= 3);
+  if (!polys.length) return [];
+  const color = op.fillColor || op.color;
+  if (op.fill === "hatch") return hatchStrokes(polys, op.angle ?? 45, op.gap, ghost, gid, color);
+  if (op.fill === "wash" || op.fill === "solid") {
+    return [{ id: uid(), t: "fill", who: "ai", kind: "ink", polys, pts: polys.flat(), solid: op.fill === "solid", ghost, gid, turn: curTurn, color: color || (op.fill === "wash" ? "sky" : "ink"), created: Date.now() }];
+  }
+  return [];
+}
+
 function strokesFromArrow(op, ghost, gid) {
   const [x1, y1] = op.from || [0, 0], [x2, y2] = op.to || [0, 0];
   const a = Math.atan2(y2 - y1, x2 - x1), hl = 18;
   const l = [x2 - hl * Math.cos(a - 0.45), y2 - hl * Math.sin(a - 0.45)];
   const r = [x2 - hl * Math.cos(a + 0.45), y2 - hl * Math.sin(a + 0.45)];
   return [
-    ...strokesFromPath(`M ${x1} ${y1} L ${x2} ${y2}`, op.width || 3, ghost, gid),
-    ...strokesFromPath(`M ${l[0]} ${l[1]} L ${x2} ${y2} L ${r[0]} ${r[1]}`, op.width || 3, ghost, gid),
+    ...strokesFromPath(`M ${x1} ${y1} L ${x2} ${y2}`, op.width || 3, ghost, gid, op.color),
+    ...strokesFromPath(`M ${l[0]} ${l[1]} L ${x2} ${y2} L ${r[0]} ${r[1]}`, op.width || 3, ghost, gid, op.color),
   ];
 }
 function strokesFromCircle(op, ghost, gid) {
@@ -561,7 +740,7 @@ function strokesFromCircle(op, ghost, gid) {
     const k = 1 + 0.05 * (t / (Math.PI * 2));   // 手绘圈：首尾错开一点
     pts.push([cx + rx * k * Math.cos(a0 + t), cy + ry * k * Math.sin(a0 + t), 0.55]);
   }
-  return [{ id: uid(), t: "stroke", who: "ai", kind: "ink", pts, w: op.width || 2.5, ghost, gid, created: Date.now() }];
+  return [strokeItem(pts, op.width || 2.5, ghost, gid, op.color)];
 }
 
 function animateItem(it, onPage, speedUp = 1) {
@@ -569,6 +748,7 @@ function animateItem(it, onPage, speedUp = 1) {
     const total = it.t === "text" ? [...it.text].length : it.pts.length;
     let dur;
     if (it.t === "text") dur = Math.min(total * 75, 6000);
+    else if (it.t === "fill") dur = 450;
     else { let L = 0; for (let i = 1; i < it.pts.length; i++) L += Math.hypot(it.pts[i][0] - it.pts[i - 1][0], it.pts[i][1] - it.pts[i - 1][1]); dur = Math.max(120, Math.min(L / 1.1, 2500)); }
     dur /= speedUp;
     it.prog = 0;
@@ -604,9 +784,13 @@ function opToItems(op, ghost, gid) {
   let items;
   switch (op.op) {
     case "write": items = op.text ? [makeText(op, ghost, gid)] : []; break;
-    case "path": items = op.d ? strokesFromPath(String(op.d), op.width, ghost, gid) : []; break;
+    case "path":
+      if (!op.d) { items = []; break; }
+      // 先上色（淡彩/实心/排线），再勾线：轮廓压在颜色上面，更像先铺色后描边的漫画
+      items = [...(op.fill ? fillItems(op, ghost, gid) : []), ...(op.outline === false ? [] : strokesFromPath(String(op.d), op.width, ghost, gid, op.color))];
+      break;
     case "arrow": items = strokesFromArrow(op, ghost, gid); break;
-    case "circle": items = strokesFromCircle({ x: clampX(op.x), y: clampY(op.y), w: Number(op.w) || 100, h: Number(op.h) || 60, width: op.width }, ghost, gid); break;
+    case "circle": items = strokesFromCircle({ x: clampX(op.x), y: clampY(op.y), w: Number(op.w) || 100, h: Number(op.h) || 60, width: op.width, color: op.color }, ghost, gid); break;
     default: items = [];
   }
   // 同一个指令画出的笔画属于同一个"对象"，带上模型给的标签，方便它下回合引用
@@ -618,7 +802,7 @@ function opToItems(op, ghost, gid) {
 async function drawOpItems(op, target, ghost, gid, speedUp) {
   for (const it of opToItems(op, ghost, gid)) {
     if (it.t === "text") placeText(it, target);
-    await animateItem(it, target, speedUp);
+    await animateItem(it, target, (speedUp || 1) * (it.w < 1.5 ? 4 : 1));
   }
 }
 
@@ -632,6 +816,21 @@ async function execOp(op) {
     case "write": case "path": case "arrow": case "circle": {
       if (op.op === "write" && op.text) nb.log.push({ who: "ai", text: op.text, at: Date.now() });
       await drawOpItems(op, page(), false);
+      return;
+    }
+    case "draw": {
+      const ill = op._ill || startIllustration(op);
+      const target = page();
+      let x = clampX(op.x ?? 80), y = clampY(op.y ?? 200);
+      const spot = findSpot([x, y, ill.w, ill.h], target);
+      if (spot) [x, y] = spot;
+      const subject = String(op.subject || op.label || "");
+      nb.log.push({ who: "ai", text: M().drew(subject), at: Date.now() });
+      const label = String(op.label || subject).slice(0, 40);
+      const hold = { id: uid(), t: "hold", who: "ai", kind: "hold", label, pts: [[x, y], [x + ill.w, y + ill.h]], created: Date.now() };
+      target.items.push(hold);
+      renderBase();
+      paintIllustration(ill, target, hold, x, y, label);   // 不等它画完
       return;
     }
     case "suggest": {
@@ -879,3 +1078,97 @@ $("#btnLang").onclick = async () => {
 };
 
 loadShelf();
+
+// ---------------- 开发测试接口（地址带 ?dev=1 才开启）：用脚本模拟手写、手绘、圈问 ----------------
+if (new URLSearchParams(location.search).has("dev")) {
+  // 文字 → 手写笔画：把字渲染出来，细化成骨架，再沿骨架描成一笔一笔
+  const textStrokes = (text, x0, y0, size = 40, font = '"Microsoft YaHei", sans-serif') => {
+    const R = 2, lines = String(text).split("\n"), out = [];
+    lines.forEach((line, li) => {
+      const cv = document.createElement("canvas"), g = cv.getContext("2d");
+      g.font = `${size * R}px ${font}`;
+      const tw = Math.ceil(g.measureText(line).width) + 8, th = Math.ceil(size * R * 1.4);
+      cv.width = tw; cv.height = th;
+      g.font = `${size * R}px ${font}`; g.textBaseline = "top"; g.fillStyle = "#000"; g.fillText(line, 4, size * R * 0.15);
+      const d = g.getImageData(0, 0, tw, th).data, img = new Uint8Array(tw * th);
+      for (let i = 0; i < tw * th; i++) img[i] = d[i * 4 + 3] > 110 ? 1 : 0;
+      // Zhang-Suen 细化
+      const at = (x, y) => (x < 0 || y < 0 || x >= tw || y >= th ? 0 : img[y * tw + x]);
+      for (let changed = true; changed; ) {
+        changed = false;
+        for (const pass of [0, 1]) {
+          const del = [];
+          for (let y = 1; y < th - 1; y++) for (let x = 1; x < tw - 1; x++) {
+            if (!at(x, y)) continue;
+            const p = [at(x, y - 1), at(x + 1, y - 1), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1), at(x - 1, y + 1), at(x - 1, y), at(x - 1, y - 1)];
+            const B = p.reduce((a, b) => a + b, 0);
+            let A = 0; for (let k = 0; k < 8; k++) if (!p[k] && p[(k + 1) % 8]) A++;
+            if (B < 2 || B > 6 || A !== 1) continue;
+            if (pass === 0 ? p[0] * p[2] * p[4] || p[2] * p[4] * p[6] : p[0] * p[2] * p[6] || p[0] * p[4] * p[6]) continue;
+            del.push(y * tw + x);
+          }
+          if (del.length) { changed = true; for (const i of del) img[i] = 0; }
+        }
+      }
+      // 沿骨架走成折线：先从端点出发，再处理剩下的环
+      const N = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]];
+      const nb8 = (x, y) => N.map(([dx, dy]) => [x + dx, y + dy]).filter(([a, b]) => at(a, b));
+      const seen = new Uint8Array(tw * th);
+      const walk = (x, y) => {
+        const pts = [[x, y]]; seen[y * tw + x] = 1;
+        for (;;) {
+          const nx = nb8(x, y).find(([a, b]) => !seen[b * tw + a]);
+          if (!nx) break;
+          [x, y] = nx; seen[y * tw + x] = 1; pts.push([x, y]);
+        }
+        return pts;
+      };
+      const paths = [];
+      for (const ends of [true, false]) for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
+        if (!at(x, y) || seen[y * tw + x]) continue;
+        if (ends && nb8(x, y).length !== 1) continue;
+        const p = walk(x, y); if (p.length > 2) paths.push(p);
+      }
+      for (const p of paths) {
+        const pts = p.filter((_, i) => i % 3 === 0 || i === p.length - 1).map(([px, py]) => [x0 + px / R, y0 + li * size * 1.4 + py / R]);
+        out.push(pts);
+      }
+    });
+    return out;
+  };
+  const userStroke = (pts) => ({ id: uid(), t: "stroke", who: "user", kind: "ink", w: 3.2, created: Date.now(),
+    pts: pts.map(([x, y]) => [x + (Math.random() - 0.5) * 0.8, y + (Math.random() - 0.5) * 0.8, 0.5 + Math.random() * 0.1]) });
+  const idle = () => new Promise((r) => { const tick = () => (busy ? setTimeout(tick, 300) : r()); tick(); });
+  window.dyna = {
+    // 手写一段字（学习者的红色新笔迹）
+    write(text, x, y, size = 36) { commitChange([], textStrokes(text, x, y, size).map(userStroke)); clearTimeout(idleTimer); },
+    // 手绘：SVG path，按 M 断成多笔
+    sketch(d) { commitChange([], samplePath(d, 3).map((p) => userStroke(humanize(p, 1.2)))); clearTimeout(idleTimer); },
+    // 圈问：在 (x,y,w,h) 画一个橙色虚线圈，然后让笔记本回应
+    async lasso(x, y, w, h) {
+      const pts = []; for (let a = -2.3; a <= Math.PI * 2 - 2.1; a += 0.05) pts.push([x + w / 2 + (w / 2 + 8) * Math.cos(a), y + h / 2 + (h / 2 + 8) * Math.sin(a), 0.5]);
+      commitChange([], [{ id: uid(), t: "stroke", who: "user", kind: "lasso", w: 3, pts, created: Date.now() }]);
+      pendingLasso = [x, y, w, h]; await idle(); await aiTurn("lasso");
+    },
+    async ask() { clearTimeout(idleTimer); await idle(); await aiTurn("ask"); },
+    accept() { $("#btnAccept").click(); }, dismiss() { $("#btnDismiss").click(); },
+    newPage() { $("#btnAddPage").click(); },
+    // 直接把一段插画师输出（JSON Lines）画到 (x,y,w,h)，用来看画风
+    paint(jsonl, x, y, w, h) {
+      const ops = jsonl.split("\n").map(parseOp).filter(Boolean);
+      const ill = { w, h, st: { done: true }, next: async () => ops.shift() || null };
+      const hold = { id: uid(), t: "hold", who: "ai", kind: "hold", label: "test", pts: [[x, y], [x + w, y + h]] };
+      page().items.push(hold);
+      return paintIllustration(ill, page(), hold, x, y, "test");
+    },
+    idle,
+    elements: () => describeElements(),
+    log: (n = 12) => nb.log.slice(-n).map((e) => `${e.who}: ${e.text}`).join("\n"),
+    status: () => $("#status").textContent,
+    busy: () => busy || drawing > 0,
+    // 不等回应：发起后立刻返回（脚本里再轮询 busy()）
+    go(kind = "ask") { clearTimeout(idleTimer); aiTurn(kind); return "started"; },
+    goLasso(x, y, w, h) { this.lasso(x, y, w, h); return "started"; },
+    page: () => nb.pageIndex,
+  };
+}
