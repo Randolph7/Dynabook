@@ -1,0 +1,45 @@
+*{box-sizing:border-box}
+body{color:#202020;background:#fafaf8;max-width:1480px;margin:auto;padding:0 4vw 36px;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+header,nav,.row,form{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+header{border-bottom:1px solid #c6c6c2;padding:18px 0;gap:20px}
+a{color:inherit;text-decoration:none;font:bold 22px Georgia}
+small{color:#555;font:13px/1.6 system-ui,sans-serif}
+#saved,#source{margin-left:auto}
+#book{border-left:1px solid #bbb;padding-left:18px}
+nav{margin:22px 0 26px;gap:0}
+nav button{border:0;border-bottom:2px solid #ddd;border-radius:0;flex:1;text-align:left;background:none;padding:10px 6px}
+nav button[aria-current=true]{border-color:#111;font-weight:bold}
+.spread{display:grid;grid-template-columns:minmax(0,2.25fr) minmax(290px,1fr);gap:3.4vw}
+h1,h2,#prompt,#observation,#review,#feedback,#response{font-family:KaiTi,STKaiti,"Kaiti SC",serif}
+h1{font-size:clamp(23px,2vw,32px);margin:0 0 18px}
+h2{font-size:27px;margin:5px 0}
+p{margin:10px 0}
+#prompt,#observation,#feedback,#response{font-size:20px;line-height:1.55}
+#number{letter-spacing:2px}
+#sheet{position:relative;aspect-ratio:1000/620;overflow:hidden;background:white;border:1px solid #ccc;border-radius:3px}
+canvas,img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;filter:grayscale(1)}
+#notes{touch-action:none;filter:none}
+#reflection,#query,.learner,#pen{color:#1756b3}
+#pen[aria-pressed=true]{background:#1756b3;border-color:#1756b3;color:white}
+#reflection,#query,.learner{font-family:KaiTi,STKaiti,"Kaiti SC",serif;font-size:21px}
+#drawing,#image{filter:grayscale(1)}
+#tools,#actions,#controls{margin:14px 0}
+button,textarea,input{background:white;padding:8px 13px;font:inherit;font-size:15px;color:inherit;border-radius:6px;border:1px solid #aaa}
+button,summary{cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+button:hover:not(:disabled){border-color:#222}
+button[aria-pressed=true],#next:not(:disabled){background:#202020;color:white}
+#answers button{display:block;width:100%;text-align:left;margin:8px 0}
+#next{flex:1}
+#observation:not(:empty),#feedback:not(:empty),#response:not(:empty){border-left:2px solid #444;padding:4px 12px;background:#f1f1ee}
+#ask{font-weight:600}
+details{border-top:1px solid #ccc;padding-top:13px;margin-top:18px;font-size:15px}
+textarea{width:100%;resize:vertical}
+#chat input{min-width:0;flex:1}
+#chat{margin-top:10px}
+#review{background:white;border:1px solid #ccc;padding:4%;font-size:21px}
+#review strong{font-size:26px;display:block;margin-bottom:20px;border-bottom:1px solid #ddd;padding-bottom:10px}
+#review p{padding:6px 0}
+[hidden]{display:none!important}
+@media(max-width:850px){.spread{grid-template-columns:1fr}body{padding:0 3vw 24px}header{gap:10px}nav button{font-size:13px;padding:5px}nav{margin:12px 0}#tools{margin-bottom:0}}
+@media print{header,nav,#actions,details,textarea,#notice{display:none}.spread{display:block}body{background:white}}

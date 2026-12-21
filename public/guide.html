@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>学习手记 · Dynabook</title>
+<link rel="stylesheet" href="guide.css">
+<header><a id="home" href="/">‹　Dynabook</a><span id="book"></span><small id="saved" role="status"></small><button id="print" hidden>打印小结</button></header>
+<main>
+<nav id="steps" aria-label="学习进度"></nav>
+<div class="spread">
+<section>
+  <h1 id="question"></h1>
+  <div id="sheet">
+    <canvas width="1000" height="620" id="drawing"></canvas>
+    <img id="image" hidden alt="">
+    <canvas width="1000" height="620" id="notes" aria-label="本页手写"></canvas>
+  </div>
+  <div class="row" id="tools">
+    <button id="pen" aria-pressed="false">✎ 手写</button><button id="undo">撤一笔</button><button id="play">重看落笔</button>
+    <small id="source"></small>
+  </div>
+  <div id="review" hidden></div>
+</section>
+<aside>
+  <small id="number"></small>
+  <h2 id="title"></h2>
+  <p id="prompt"></p>
+  <div class="row" id="controls"></div>
+  <p id="observation"></p>
+  <p id="ask"></p>
+  <div id="answers"></div>
+  <p id="feedback" role="status"></p>
+  <div id="conclude" hidden>
+    <textarea maxlength="600" rows="4" id="reflection" placeholder="用自己的话说说看…"></textarea>
+    <p id="response"></p>
+  </div>
+  <div class="row" id="actions"><button id="prev">上一页</button><button id="next">继续　→</button></div>
+  <details id="talk"><summary>向笔记本提问</summary>
+    <div id="messages"></div>
+    <form id="chat"><input id="query" placeholder="写下此刻的问题" maxlength="400" required><button>提问</button></form>
+  </details>
+  <small id="notice" role="alert"></small>
+</aside>
+</div>
+</main>
+<script type="module" src="guide.js"></script>
+</html>

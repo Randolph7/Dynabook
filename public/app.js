@@ -1,5 +1,7 @@
 // Dynabook 前端：书架 / 画板 / AI 指令执行器
 import { t, setLang, getLang, applyI18n } from "./i18n.js";
+import {guides,matchGuide,courseFor} from "./guide-data.js";
+import { echo, extend, glyphRuns, localAction, place, repeats, validAction } from "./roam.js";
 const W = 1200, H = 1600;                 // 一页纸的逻辑尺寸
 const IDLE_MS = 2600;                     // 停笔多久后自动回应
 const FONT_ZH = 'KaiTi, STKaiti, "楷体", "Kaiti SC", serif';
@@ -24,6 +26,7 @@ let tool = "pen";
 let live = null;               // 正在书写的笔画
 let erasing = null;            // 正在擦除时被擦掉的元素
 let penSeen = false;           // 用过手写笔后忽略手指触摸（防误触）
+let activePointer = null;
 let busy = false;              // AI 回合进行中
 let idleTimer = null;
 let pendingLasso = null;
@@ -102,7 +105,7 @@ function itemColor(it, snap) {
     if (it.ghost) return SNAP.ghost;
     if (it.kind === "lasso") return SNAP.lasso;
     if (it.who === "ai") return SNAP.ai;
-    return it.created > (nb.lastSeenAt || 0) ? SNAP.userNew : SNAP.userOld;
+    return it.created > ((roaming() ? page().seenAt : nb.lastSeenAt) || 0) ? SNAP.userNew : SNAP.userOld;
   }
   if (it.ghost) return COLORS.ghost;
   if (it.kind === "lasso") return COLORS.lasso;
@@ -229,7 +232,7 @@ function drawPaper(c) {
 function renderBase() {
   bctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
   drawPaper(bctx);
-  for (const it of page().items) if (it.prog === undefined && !it.moving) drawItem(bctx, it);
+  for (const it of page().items) if (it.prog === undefined && !it.moving && !draft?.animating?.has(it)) drawItem(bctx, it);
   present();
 }
 // 墨水屏刷新慢：AI 动画最多约 8 帧/秒，最后一帧一定补上；学习者正在落笔时不限速
@@ -248,6 +251,7 @@ function presentNow() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(base, 0, 0);
   ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
+  if (draft?.animating) paintDraft();
   for (const it of page().items) if (it.prog !== undefined || it.moving) drawItem(ctx, it);
   if (live) drawItem(ctx, live);
 }
@@ -276,6 +280,7 @@ function hist() {
   return history.get(nb.pageIndex);
 }
 function applyChange(ch, reverse) {
+  if (roaming()) clearRoam();
   const rm = reverse ? ch.added : ch.removed, add = reverse ? ch.removed : ch.added;
   const ids = new Set(rm.map((i) => i.id));
   page().items = page().items.filter((i) => !ids.has(i.id)).concat(add);
@@ -298,10 +303,13 @@ function toLogical(e) {
 }
 
 canvas.addEventListener("pointerdown", (e) => {
+  if (activePointer !== null) return;
   if (e.pointerType === "pen") penSeen = true;
   if (e.pointerType === "touch" && penSeen) return;
   if (e.pointerType === "mouse" && e.button !== 0) return;
+  activePointer = e.pointerId;
   canvas.setPointerCapture(e.pointerId);
+  if (roaming()) clearRoam();
   clearTimeout(idleTimer);
   const pt = toLogical(e);
   if (tool === "eraser" || e.buttons === 32) { erasing = []; eraseAt(pt); return; }
@@ -310,6 +318,7 @@ canvas.addEventListener("pointerdown", (e) => {
 });
 
 canvas.addEventListener("pointermove", (e) => {
+  if (e.pointerId !== activePointer) return;
   if (!live && !erasing) return;
   const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
   for (const ev of evs.length ? evs : [e]) {
@@ -321,7 +330,9 @@ canvas.addEventListener("pointermove", (e) => {
   requestPresent();
 });
 
-function endStroke() {
+function endStroke(e) {
+  if (e?.pointerId != null && e.pointerId !== activePointer) return;
+  activePointer = null;
   if (erasing) {
     if (erasing.length) {
       const removed = erasing; erasing = null;
@@ -335,14 +346,15 @@ function endStroke() {
   if (s.kind === "lasso") {
     const b = bboxOf(s);
     if (b[2] < 20 || b[3] < 20) { requestPresent(); return; }
-    commitChange([], [s]);
+    if (!roaming()) commitChange([], [s]);
+    else requestPresent();
     pendingLasso = b.map(Math.round);
     setTool("pen");
-    armIdle(1200);
+    armIdle(roaming() ? 250 : 1200);
     return;
   }
   commitChange([], [s]);
-  armIdle(IDLE_MS);
+  armIdle(roaming() ? 1050 : IDLE_MS);
 }
 canvas.addEventListener("pointerup", endStroke);
 canvas.addEventListener("pointercancel", endStroke);
@@ -385,6 +397,7 @@ document.addEventListener("keydown", (e) => {
 
 // ---------------- 自动回应 ----------------
 function hasNewUserInk() {
+  if (roaming()) return page().items.some(i => i.who === "user" && i.created > (page().seenAt || 0));
   return nb.pages.some((p) => p.items.some((it) => it.who === "user" && it.created > (nb.lastSeenAt || 0)));
 }
 function armIdle(ms) {
@@ -623,8 +636,228 @@ async function paintIllustration(ill, target, hold, x, y, label) {
 }
 
 // ---------------- AI 回合 ----------------
+// Render the actual strokes again, without grid lines, compression or nearby answers.
+function focusImage(group, [x,y,w,h]) {
+  const c = document.createElement("canvas");
+  const k = Math.min(2, 1280/(w+56), 900/(h+56));
+  const runs = group.length >= 4 && group.every(i => i.t === "stroke")
+    ? glyphRuns(group.map(bboxOf)) : [];
+  c.width = Math.ceil((w+56)*k);
+  c.height = Math.ceil((h+56)*k);
+  const g = c.getContext("2d");
+  g.fillStyle = "white";
+  g.fillRect(0,0,c.width,c.height);
+  g.save();
+  g.scale(k,k);
+  g.translate(28-x,28-y);
+  for (const it of group) drawItem(g,{...it, created:0, who:"user", prog:undefined},true);
+  g.restore();
+  // Downsample long strokes while preserving both pen endpoints.
+  const ink = runs.length && group.length <= 160 ? {
+    groups: runs.length <= 24 ? runs.map(r => r.indices) : [],
+    strokes: group.map(({pts}) => {
+      const n = Math.min(200,pts.length);
+      return Array.from({length:n}, (_,i) => {
+        const [px,py] = pts[Math.round(i*(pts.length-1)/Math.max(1,n-1))];
+        return [Math.round(px*12),Math.round(py*12)];
+      }).flat();
+    })
+  } : null;
+  return { image:c.toDataURL("image/png"), ink };
+}
+
+const roaming = () => nb?.mode === "roam";
+let roamRequest, draft;
+function clearRoam() {
+  roamRequest?.abort();
+  const animating = draft?.animating;
+  roamRequest = draft = pendingLasso = null;
+  clearTimeout(idleTimer);
+  updateGhostBar();
+  setStatus(t("free"));
+  $("#readingForm").classList.add("hidden");
+  if (animating) renderBase();
+  else present();
+}
+
+function finishDraft(keep) {
+  if (!draft) return;
+  const { items, event } = draft;
+  if (!keep) event.decision = "dismissed";
+  clearRoam();
+  if (!keep) commitChange(items, []);
+}
+
+function makeDraft(action, focus, strokes, occupied) {
+  const gid = uid();
+  if (action.tool === "extend") {
+    const pts = extend(strokes.at(-1),action.shape,action.side,occupied);
+    if (!pts) return null;
+    return [{ ...strokeItem(pts,3.6,true,gid), oid:gid }];
+  }
+  let items;
+  if (action.tool === "write") {
+    items = [makeText({ text:action.text.trim(), size:31, x:40, y:40, w:action.text.length>24 ? 560 : 390 }, true, gid)];
+  } else {
+    const lines = action.tool === "echo" ? echo(strokes, focus, action.transform) : action.lines;
+    const span = Math.max(focus[2],focus[3]);
+    const scale = action.tool === "echo" ? Math.min(300,span)*(action.transform === "shrink" ? .55 : 1)
+      : Math.max(145,Math.min(270,span));
+    items = lines.map(line => strokeItem(line.map(([x,y]) => [x*scale/100,y*scale/100,.5]), 3.6, true, gid));
+  }
+  const [x,y,w,h] = unionBox(items.map(bboxOf));
+  const pos = place(focus,w,h,action.side,occupied);
+  if (!pos) return null;
+  const dx = pos[0]-x, dy = pos[1]-y;
+  for (const it of items) {
+    it.oid = gid;
+    if (it.t === "text") { it.x += dx; it.y += dy; }
+    else it.pts = it.pts.map(([a,b,p]) => [a+dx,b+dy,p]);
+  }
+  return items;
+}
+
+async function requestRoam(body, signal, onStage) {
+  const res = await fetch("/api/ai/roam", { method:"POST", signal,
+    headers:{"Content-Type":"application/json","Accept":"application/x-ndjson"},body:JSON.stringify(body) });
+  if (!res.ok) throw new Error(res.statusText);
+  if (!res.body || !res.headers.get("content-type")?.includes("ndjson")) return res.json();
+  const reader = res.body.getReader(), decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const {value,done} = await reader.read();
+    if (done) throw new Error("Missing response");
+    buffer += decoder.decode(value,{stream:true});
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      const packet = JSON.parse(line);
+      if (!packet.stage) return packet;
+      if (!signal.aborted) onStage(packet.stage);
+    }
+  }
+}
+
+async function roamTurn(trigger, selection = pendingLasso, correction) {
+  if (live || erasing) return;
+  const previous = ["remix","correct"].includes(trigger) ? draft : null;
+  clearRoam();
+  const pg = page();
+  const all = pg.items.filter(i => i.kind !== "lasso" && !previous?.items.includes(i));
+  const ink = all.filter(i => i.who === "user");
+  const selected = selection ? all.filter(i => overlaps(selection,bboxOf(i),1)) : null;
+  const fresh = ink.filter(it => it.created > (pg.seenAt || 0));
+  const group = previous?.group ?? selected ?? (fresh.length ? fresh : ink.length
+    ? clusterStrokes(ink.slice(-160),65).find(g => g.items.includes(ink.at(-1))).items
+    : all.filter(i => i.oid === all.at(-1)?.oid));
+  const focus = unionBox(group.map(bboxOf)) || selection || [600,390,0,0];
+  const strokes = group.filter(i => i.t === "stroke").sort((a,b) => a.created-b.created);
+  const canEcho = strokes.length > 0 && strokes.length === group.length && Math.max(focus[2],focus[3]) > 14;
+  const recent = (pg.roamLog ||= []);
+  const request = roamRequest = new AbortController();
+  const started = Date.now();
+  let action, reason = "api";
+  const useFlash = $("#flashText").checked;
+  const local = !all.length || trigger === "spark" || cfg.mock || (!useFlash && !cfg.hasKey);
+  let model = useFlash ? "DeepSeek Flash" : cfg.provider === "minimax" ? "MiniMax-M4" : cfg.providers[cfg.provider].model;
+  if (!local) {
+    let stage = "readingInk";
+    const progress = () => setStatus(`${stage === "readingInk" ? "" : stage === "flash" ? "DeepSeek Flash · " : model+" · "}${t(stage === "flash" ? "answering" : stage)} ${Math.floor((Date.now()-started)/1000)}s`, "busy");
+    progress();
+    const timer = setInterval(progress,EINK ? 5000 : 1000);
+    request.signal.addEventListener("abort", () => clearInterval(timer), {once:true});
+    try {
+      const result = await requestRoam({ notebookId:nb.id, image:snapshot(selection), flashVision:useFlash,
+        detail:group.length ? focusImage(group,focus) : null, focus, trigger, canEcho, recent, correction },
+        request.signal, mode => { stage = mode === "text" ? "answering" : "stLooking"; progress(); });
+      if (validAction(result.action,trigger,canEcho)) {
+        action = result.action;
+        model = result.model || model;
+      } else reason = result.reason || "invalid";
+    } catch (e) {
+      if (!request.signal.aborted) console.warn("roam",e);
+    } finally { clearInterval(timer); }
+  }
+  if (request.signal.aborted) return;
+  roamRequest = null;
+  if (previous) {
+    draft = previous;
+    showReplyControls();
+  }
+  if (!local && !action) return setStatus(model+" · "+t("roamFailure",reason),"err");
+  pg.seenAt = started;
+  scheduleSave();
+  if (action?.tool === "wait") return setStatus(model+" · "+t("free"));
+  if (trigger === "remix" && action && repeats(action,recent.at(-1))) return setStatus(model+" · "+t("roamFailure","repeat"),"err");
+  action ||= localAction(focus,canEcho,recent.at(-1)?.tool);
+  const occupied = all.map(bboxOf);
+  let items = makeDraft(action, focus, strokes, occupied);
+  if (!items && action.tool === "extend" && local) {
+    action = localAction(focus,false);
+    items = makeDraft(action,focus,strokes,occupied);
+  }
+  if (!items) return setStatus(t("noRoom"));
+  const event = { tool:action.tool, side:action.side, text:action.tool === "write" ? action.text : undefined,
+    transform:action.tool === "echo" ? action.transform : undefined,
+    shape:action.tool === "extend" ? action.shape : undefined,
+    lines:action.tool === "sketch" ? action.lines.map(line => line.map(p => p.map(Math.round))) : undefined,
+    reading:correction || (typeof action.reading === "string" ? action.reading.slice(0,240) : ""),
+    decision:"kept" };
+  if (previous) previous.event.decision = trigger;
+  recent.push(event);
+  if (recent.length > 6) recent.shift();
+  for (const item of items) item.ghost = false;
+  commitChange(previous?.items || [],items);
+  draft = { items, event, selection, group, start:performance.now(), animating:EINK ? null : new Set(items) };
+  showReplyControls();
+  setStatus(local ? t("local") : model+" · "+t("preview")+" "+((Date.now()-started)/1000).toFixed(1)+"s");
+  if (EINK) return;
+  const current = draft;
+  function frame() {
+    if (draft !== current) return;
+    if (performance.now()-current.start >= 700) {
+      current.animating = null;
+      renderBase();
+    } else {
+      present();
+      requestAnimationFrame(frame);
+    }
+  }
+  renderBase();
+  frame();
+}
+
+function showReplyControls() {
+  updateGhostBar();
+  $("#readingForm").classList.toggle("hidden", !draft.event.reading);
+  $("#readingInput").value = draft.event.reading;
+}
+$("#readingForm").onsubmit = e => {
+  e.preventDefault();
+  const correction = $("#readingInput").value.trim();
+  if (draft && correction) roamTurn("correct",draft.selection,correction);
+};
+
+function paintDraft() {
+  const { items, start } = draft;
+  const n = Math.min(1,(performance.now()-start)/700)*items.length;
+  items.forEach((it,i) => {
+    if (i >= n) return;
+    const length = it.t === "text" ? [...it.text].length : it.pts.length;
+    drawItem(ctx, n >= i+1 ? it : { ...it, prog: (n-i)*length });
+  });
+}
+
+$("#btnRemix").onclick = () => roamTurn("remix", draft?.selection);
+$("#btnSpark").onclick = () => roamTurn("spark", null);
+$("#autoReply").onchange = () => {
+  if (roaming() && !$("#autoReply").checked && !draft) clearRoam();
+};
+
+
 async function aiTurn(trigger) {
   if (busy || !nb) return;
+  if (roaming()) return roamTurn(trigger);
   busy = true;
   clearTimeout(idleTimer);
   const lasso = trigger === "lasso" ? pendingLasso : null;
@@ -776,7 +1009,7 @@ function fillItems(op, ghost, gid) {
 }
 
 // 按 id 找页面上已画的对象（中心和外框）
-// 同一页上 id 重名时（比如后面又画了一个 apple），用最近画的那一个
+// 同一页上 id 重名时（比如后面又画了一个 ball），用最近画的那一个
 function namedItems(name, pg = page()) {
   const its = pg.items.filter((i) => (i.name === name || i.uref === name) && !i.faint);
   if (!its.length) return its;
@@ -820,7 +1053,7 @@ function dashify(pts, on = 16, off = 11) {
 // 按关系定位，坐标由程序算：
 //   "around":"earth"          圆心放在 earth 的中心（轨道、同心圆）
 //   "on":"orbit","at":45      圆心放在 orbit 的轮廓上，45° 方向（0° 向右，90° 向上）
-//   "on":"earth","at":90,"outside":true   贴在 earth 外面（比如站在地球上的苹果）
+//   "on":"earth","at":90,"outside":true   贴在 earth 外面（例如标出圆周外侧的位置）
 function placeByRelation(op) {
   op = { ...op };
   if (typeof op.around === "string") { const c = findNamed(op.around); if (c) { op.cx = c.cx; op.cy = c.cy; } }
@@ -836,8 +1069,8 @@ function placeByRelation(op) {
 }
 
 // 让一个对象动起来（学习者画的图形也可以，用 u1 这样的编号）：
-//   {"op":"move","id":"apple","to":"ground"}            直线落下，碰到 ground 就停；落体自动越落越快
-//   {"op":"move","id":"apple","to":[600,1200]}          移到某点
+//   {"op":"move","id":"ball","to":"ground"}            直线落下，碰到 ground 就停；落体自动越落越快
+//   {"op":"move","id":"ball","to":[600,1200]}          移到某点
 //   {"op":"move","id":"moon","along":"earth","turns":0.25}  绕 earth 的中心转 1/4 圈（正数逆时针）
 //   {"op":"move","id":"ball","path":"M ... "}           沿路径的形状走（从对象当前位置出发）
 // 路上按相同的时间间隔留下淡淡的残影（频闪照片），动完留在新位置；紧挨着的短标注跟着一起走
@@ -1135,14 +1368,16 @@ async function execOp(op) {
 // ---------------- 建议墨迹 ----------------
 function updateGhostBar() {
   const has = nb && page().items.some((i) => i.ghost && i.prog === undefined);
-  $("#ghostBar").classList.toggle("hidden", !has);
+  $("#ghostBar").classList.toggle("hidden", !has && !draft);
 }
 $("#btnAccept").onclick = () => {
+  if (roaming()) return finishDraft(true);
   const ghosts = page().items.filter((i) => i.ghost && i.prog === undefined);
   commitChange(ghosts, ghosts.map((g) => ({ ...g, id: uid(), ghost: false })));
   nb.log.push({ who: "sys", text: M().accepted, at: Date.now() });
 };
 $("#btnDismiss").onclick = () => {
+  if (roaming()) return finishDraft(false);
   const ghosts = page().items.filter((i) => i.ghost && i.prog === undefined);
   commitChange(ghosts, []);
   nb.log.push({ who: "sys", text: M().dismissed, at: Date.now() });
@@ -1172,6 +1407,7 @@ function addSee(text) {
   while (ul.children.length > 8) ul.lastChild.remove();
 }
 function goPage(i) {
+  if (roaming()) clearRoam();
   nb.pageIndex = Math.max(0, Math.min(nb.pages.length - 1, i));
   $("#pageNo").textContent = `${nb.pageIndex + 1} / ${nb.pages.length}`;
   renderBase(); updateGhostBar(); scheduleSave();
@@ -1198,6 +1434,7 @@ function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNo
 async function loadShelf() {
   cfg = await api("/api/config");
   setLang(cfg.lang); applyI18n();
+  for (const link of document.querySelectorAll(".lessons a,#openCannon")) link.search="?lang="+getLang();
   $("#mockWarn").classList.toggle("hidden", !cfg.mock);
   $("#keyWarn").classList.toggle("hidden", cfg.hasKey || cfg.mock);
   const list = await api("/api/notebooks");
@@ -1225,11 +1462,30 @@ async function loadShelf() {
 
 async function openNotebook(id) {
   nb = await api(`/api/notebooks/${id}`);
+  if(nb.mode==="discovery"){location.href="discovery.html?id="+encodeURIComponent(id);return}
+  if(nb.mode==="guide"){location.href="guide.html?id="+encodeURIComponent(id);return}
+  pendingLasso = null;
+  $("#roamHelp").classList.toggle("hidden", !roaming());
+  $("#flashWrap").classList.toggle("hidden", !roaming() || !cfg.flashAvailable || cfg.mock);
+  $("#flashText").checked = !!cfg.flashAvailable && localStorage.getItem("dyna.flashVision") === "1";
+  $("#flashText").onchange = e => {
+    clearRoam();
+    localStorage.setItem("dyna.flashVision",e.target.checked ? "1" : "0");
+    setStatus(e.target.checked ? "DeepSeek Flash · "+t("flashHint") : t("free"));
+  };
+  $("#notebook").classList.toggle("roaming", roaming());
+  $("#btnRemix").classList.toggle("hidden", !roaming());
+  $("#btnClose").title = t(roaming() ? "shelfTitle" : "closeNbTitle");
+  $("#btnAsk").textContent = t(roaming() ? "join" : "ask");
+  $("#btnAccept").classList.toggle("hidden", roaming());
+  $("#btnAccept").textContent = t("accept");
+  $("#btnDismiss").textContent = t(roaming() ? "drop" : "dismiss");
   nb.log ||= []; nb.profileNotes ||= []; nb.pages ||= [{ items: [] }];
   history.clear();
   $("#shelf").classList.add("hidden");
   $("#notebook").classList.remove("hidden");
   $("#nbTitle").textContent = nb.title;
+  $("#openCannon").classList.toggle("hidden",roaming() || !/引力|重力|牛顿|gravit|newton/i.test(nb.title+" "+nb.purpose));
   if (cfg.mock) $("#nbTitle").insertAdjacentHTML("beforeend", `<span class="mock-tag">${t("mockTag")}</span>`);
   $("#seeView").innerHTML = "";
   nb.log.filter((e) => e.who === "see").slice(-8).forEach((e) => addSee(e.text));
@@ -1239,10 +1495,11 @@ async function openNotebook(id) {
   else setStatus(cfg.hasKey ? t("stReady") : t("stNoKey"), cfg.hasKey ? "" : "err");
   resize();
   goPage(nb.pageIndex || 0);
-  if (!nb.log.length && !nb.pages.some((p) => p.items.length)) aiTurn("start");
+  if (!roaming() && !nb.log.length && !nb.pages.some((p) => p.items.length)) aiTurn("start");
 }
 
 async function backToShelf() {
+  if (roaming()) clearRoam();
   clearTimeout(idleTimer);
   await saveNow();
   nb = null;
@@ -1253,6 +1510,7 @@ async function backToShelf() {
 $("#btnBack").onclick = backToShelf;
 
 $("#btnClose").onclick = async () => {
+  if (roaming()) return backToShelf();
   if (busy) return toast(t("busyWait"));
   await saveNow();
   setStatus(t("stReflecting"), "busy");
@@ -1266,7 +1524,28 @@ $("#btnClose").onclick = async () => {
 };
 
 // ---------------- 对话框 ----------------
+$("#btnRoam").onclick = async () => {
+  try {
+    const book = await api("/api/notebooks", { method:"POST",
+      body:{ mode:"roam", lang:getLang(), title:t("roam"), purpose:t("roamSub") } });
+    await openNotebook(book.id);
+  } catch (e) { toast(e.message); }
+};
+const guideMatch=matchGuide;
+$("#dlgNew [name=purpose]").oninput=e=>{
+  const topic=guideMatch(e.target.value);
+  $("#guideOffer").classList.toggle("hidden",!e.target.value.trim());
+  const en=/^[a-z]/i.test(e.target.value.trim());
+  $("#guideTitle").textContent=topic?(en?"Available · ":"可用资料 · ")+courseFor(topic,en?"en":"zh").title:"";
+  const opts=$("#guideOffer select").options;
+  opts[0].textContent=en?"Let the agent invent an experiment":"让 Agent 现场设计互动";
+  opts[1].hidden=!topic;
+  if(!topic&&opts[1].selected)opts[0].selected=true;
+  opts[1].textContent=topic==="gravity"?(en?"Sketch lab · Newton’s cannon":"动手探索 · 牛顿大炮"):(en?"Sketch lab · Explore":"动手探索 · 黑白互动笔记");
+  opts[2].textContent=en?"Open notebook":"普通笔记本";
+};
 $("#btnNew").onclick = async () => {
+  $("#guideOffer").classList.add("hidden");
   const prof = await api("/api/profile");
   $("#newProfileWrap").classList.toggle("hidden", Boolean(prof.text?.trim()));
   const f = $("#dlgNew form"); f.reset();
@@ -1278,7 +1557,8 @@ $("#dlgNew").addEventListener("close", async () => {
   try {
     const profileText = f.get("profile")?.trim();
     if (profileText) await api("/api/profile", { method: "POST", body: { text: t("profilePrefix") + profileText } });
-    const created = await api("/api/notebooks", { method: "POST", body: { purpose: f.get("purpose"), motivation: f.get("motivation"), depth: f.get("depth"), lang: getLang() } });
+    const guide=f.get("guide")==="yes"?guideMatch(f.get("purpose")):"";
+    const created = await api("/api/notebooks", { method: "POST", body: { mode:f.get("guide")==="agent"?"discovery":undefined, guide, purpose: f.get("purpose"), motivation: f.get("motivation"), depth: f.get("depth"), lang: (guide||f.get("guide")==="agent")?(/^[a-z]/i.test(f.get("purpose").trim())?"en":"zh"):getLang() } });
     openNotebook(created.id);
   } catch (e) { toast(e.message); }
 });
@@ -1444,7 +1724,7 @@ if (new URLSearchParams(location.search).has("dev")) {
       const pts = []; for (let a = -2.3; a <= Math.PI * 2 - 2.1; a += 0.05) pts.push([x + w / 2 + (w / 2 + 8) * Math.cos(a), y + h / 2 + (h / 2 + 8) * Math.sin(a), 0.5]);
       const st = { id: uid(), t: "stroke", who: "user", kind: "lasso", w: 3, pts, created: Date.now() };
       for (let k = 2; k <= pts.length + 3; k += 3) { live = { ...st, pts: pts.slice(0, Math.min(k, pts.length)) }; requestPresent(); await new Promise((r) => setTimeout(r, 16)); }
-      live = null; commitChange([], [st]);
+      live = null; if (!roaming()) commitChange([], [st]);
       pendingLasso = [x, y, w, h]; aiTurn("lasso"); return "started";
     },
     // 手绘：SVG path，按 M 断成多笔
@@ -1452,7 +1732,7 @@ if (new URLSearchParams(location.search).has("dev")) {
     // 圈问：在 (x,y,w,h) 画一个橙色虚线圈，然后让笔记本回应
     async lasso(x, y, w, h) {
       const pts = []; for (let a = -2.3; a <= Math.PI * 2 - 2.1; a += 0.05) pts.push([x + w / 2 + (w / 2 + 8) * Math.cos(a), y + h / 2 + (h / 2 + 8) * Math.sin(a), 0.5]);
-      commitChange([], [{ id: uid(), t: "stroke", who: "user", kind: "lasso", w: 3, pts, created: Date.now() }]);
+      if (!roaming()) commitChange([], [{ id: uid(), t: "stroke", who: "user", kind: "lasso", w: 3, pts, created: Date.now() }]);
       pendingLasso = [x, y, w, h]; await idle(); await aiTurn("lasso");
     },
     async ask() { clearTimeout(idleTimer); await idle(); await aiTurn("ask"); },

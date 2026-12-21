@@ -21,7 +21,20 @@
   </header>
   <div id="mockWarn" class="warn mock hidden" data-i18n="mockWarn"></div>
   <div id="keyWarn" class="warn hidden"><span data-i18n="keyWarn"></span> <a href="#" id="keyWarnLink" data-i18n="goSettings"></a></div>
+  <nav class="lessons" aria-label="Dynabook">
+    <a href="studio.html"><b>✦</b><span data-i18n="studio"></span> ↗</a>
+    <a href="lab.html#gravity"><b>01</b><span data-i18n="labGravity"></span> ↗</a>
+    <a href="lab.html#chemistry"><b>02</b><span data-i18n="labChem"></span> ↗</a>
+    <a href="lab.html#history"><b>03</b><span data-i18n="labRome"></span> ↗</a>
+  </nav>
   <div id="books" class="books">
+    <button id="btnRoam" class="book book-new">
+      <svg width="112" height="64" viewBox="0 0 112 64" fill="none" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+        <path stroke="#bd452e" d="M5 50 Q22 51 34 21 C46 -6 61 23 39 32 Q12 42 59 43"/>
+        <path stroke="currentColor" stroke-dasharray="5 5" d="M60 43 Q81 41 77 22 T104 17 L98 6 M104 17 L91 18"/>
+      </svg>
+      <strong data-i18n="roam"></strong><em data-i18n="roamSub"></em>
+    </button>
     <button id="btnNew" class="book book-new"><span>＋</span><em data-i18n="newNotebook"></em></button>
   </div>
 </section>
@@ -31,6 +44,7 @@
   <div class="toolbar">
     <button id="btnBack" class="tb" data-i18n="shelf" data-i18n-title="shelfTitle"></button>
     <span id="nbTitle" class="nb-title"></span>
+    <a class="tb hidden" id="openCannon" href="lab.html#gravity" target="_blank" rel="noopener" data-i18n="labGravity"></a>
     <span class="sep"></span>
     <button data-tool="pen" class="tb tool active" data-i18n="pen" data-i18n-title="penTitle"></button>
     <button data-tool="eraser" class="tb tool" data-i18n="eraser" data-i18n-title="eraserTitle"></button>
@@ -39,9 +53,11 @@
     <button id="btnRedo" class="tb" data-i18n-title="redoTitle">↷</button>
     <span class="sep"></span>
     <button id="btnAsk" class="tb primary" data-i18n="ask" data-i18n-title="askTitle"></button>
+    <label id="flashWrap" class="tb toggle hidden" data-i18n-title="flashHint"><input id="flashText" type="checkbox"> <span data-i18n="flashLabel"></span></label>
     <label class="tb toggle" data-i18n-title="autoReplyTitle"><input type="checkbox" id="autoReply" checked> <span data-i18n="autoReply"></span></label>
     <span id="ghostBar" class="ghost-bar hidden">
       <button id="btnAccept" class="tb ok" data-i18n="accept"></button>
+      <button id="btnRemix" class="tb hidden" data-i18n="remix"></button>
       <button id="btnDismiss" class="tb" data-i18n="dismiss"></button>
     </span>
     <span class="grow"></span>
@@ -55,6 +71,16 @@
   <div class="nb-body">
     <div id="stage" class="stage"><canvas id="paper"></canvas></div>
     <aside class="side">
+      <section id="roamHelp" class="hidden">
+        <h3 data-i18n="roam"></h3>
+        <p data-i18n="roamHelp"></p>
+        <button class="btn" id="btnSpark" data-i18n="spark"></button>
+        <form id="readingForm" class="hidden">
+          <label for="readingInput" data-i18n="reading"></label>
+          <textarea id="readingInput" rows="3" maxlength="240"></textarea>
+          <button class="btn" data-i18n="correct"></button>
+        </form>
+      </section>
       <div class="side-block">
         <h3 data-i18n="planHead"></h3>
         <div id="planView" class="plan"></div>
@@ -73,6 +99,7 @@
   <form method="dialog" class="dlg">
     <h2 data-i18n="newNotebook"></h2>
     <label><span data-i18n="nbPurpose"></span><input name="purpose" required data-i18n-ph="nbPurposePh"></label>
+    <label id="guideOffer" class="hidden"><span id="guideTitle"></span><select name="guide"><option value="agent">Agent</option><option value="yes">引导探索 · 黑白互动笔记</option><option value="no">普通笔记本</option></select></label>
     <label><span data-i18n="nbWhy"></span><input name="motivation" data-i18n-ph="nbWhyPh"></label>
     <label><span data-i18n="nbDepth"></span>
       <select name="depth">

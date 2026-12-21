@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>自由实验室 · Dynabook</title>
+<link rel="stylesheet" href="studio.css">
+<header><a href="/">‹　Dynabook</a><strong>自由实验室</strong><span id="model"></span><button id="back" disabled>回到上一版</button><button id="fresh">新探索</button></header>
+<main>
+<section>
+  <div class="tools">
+    <button id="play" aria-pressed="true">互动</button><button id="pen" aria-pressed="false">✎ 手写</button>
+    <button id="undo">撤一笔</button><button id="replay">重看落笔</button><button id="pause">暂停</button>
+    <span id="status" role="status">准备就绪</span>
+  </div>
+  <div class="paper">
+    <canvas id="world" width="1000" height="620"></canvas>
+    <div id="empty"><i>✦</i><b>从一个念头开始</b>在这里画几笔，或写下想探索的问题</div>
+    <canvas id="overlay" width="1000" height="620" aria-label="可手写、拖动的实验画布"></canvas>
+  </div>
+  <p id="alert" role="alert"></p>
+  <details><summary>创作记录</summary><ol id="log"></ol><details><summary>当前场景源码</summary><pre id="source"></pre></details></details>
+</section>
+<aside>
+  <small id="chapter">探索手记　/　00</small>
+  <h1 id="title">想试点什么？</h1>
+  <p id="caption">让模型现场编写一个能动手玩的场景。可以随时改变规则，或者跟着新的疑问走。</p>
+  <div id="ideas">
+    <button>换一座山的位置，能让沙漠下雨吗？</button>
+    <button>两枚硬币为什么更容易一正一反？</button>
+    <button>为什么两个节拍会忽然重合？</button>
+  </div>
+  <form>
+    <textarea id="question" maxlength="1800" rows="4" placeholder="写下问题，或留空从刚才的发现继续…" aria-label="你的想法"></textarea>
+    <button id="send">开始探索　↗</button>
+    <button id="accept" type="button" hidden>使用试运行版本</button>
+    <button id="cancel" type="button" hidden>停止生成</button>
+  </form>
+  <label><input type="checkbox" id="review" checked> 让模型看画面再检查一次</label>
+  <footer>每轮最多 3 次模型调用。会发送当前画面、手写、场景程序和近期互动。记录仅存于本机浏览器。</footer>
+</aside>
+</main>
+<script type="module" src="studio.js"></script>
+</html>

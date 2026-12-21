@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dynabook</title>
+<link rel="stylesheet" href="guide.css">
+<style>
+body{background:white;max-width:1520px;color:#141414}
+header{padding:13px 0}
+h1,h2,#prompt,#observation,#response,#query,#principle,#next{font-family:"Segoe Print",KaiTi,serif}
+h1{font-size:clamp(22px,2.1vw,33px);margin:20px 0}
+h2{font-size:23px}
+#sheet{border:0}
+#desk{border-block:1px solid #bbb}
+#tools{padding:12px 0}
+#next:not(:disabled){text-align:left;padding:9px 0;border:none;background:white;color:black;text-decoration:underline;text-underline-offset:5px;font-size:18px}
+#finish{color:white;background:#191919}
+#query{min-width:120px;flex:1;font-size:18px}
+#stage{margin-top:26px;font-size:17px}
+#stage:empty{display:none}
+#response,#principle{font-size:18px;line-height:1.55}
+#observation{border-left:2px solid;padding-left:14px}
+#observation:empty{display:none}
+#number{display:block;margin-top:6px;letter-spacing:2px}
+#ask{padding-top:12px}
+#pager{margin-left:auto;display:flex;gap:10px;align-items:center}
+#notes{cursor:crosshair}
+#busy{position:absolute;inset:0;display:grid;place-content:center;text-align:center;font:22px "Segoe Print",KaiTi,serif}
+#busy[hidden]{display:none}
+#stamp{font:14px Georgia;letter-spacing:1px}
+.spread{grid-template-columns:minmax(0,2.18fr) minmax(300px,1fr);gap:3vw}
+@media(max-width:880px){.spread{grid-template-columns:1fr}}
+</style>
+<header><a href="/">‹　Dynabook</a><span id="stamp">DeepSeek · Sketchbook</span><small id="saved"></small><span id="pager"><button id="prev">‹</button><span id="count"></span><button id="forward">›</button></span></header>
+<h1 id="question"></h1>
+<div class="spread">
+ <section>
+ <div id="desk"><div id="sheet"><canvas id="drawing" width="1000" height="620"></canvas><canvas id="notes" width="1000" height="620"></canvas><div id="busy" hidden></div></div></div>
+ <div id="tools" class="row"><button id="pen" aria-pressed="false"></button><button id="undo"></button><button id="reset"></button><button id="finish"></button></div>
+ <form id="ask"><input id="query" maxlength="350" required><button id="submit"></button></form>
+ <p id="stage" role="status"></p><button hidden id="retry"></button>
+ </section>
+ <aside><small id="number"></small><h2 id="title"></h2><p id="prompt"></p><p id="observation"></p><p id="principle"></p><button id="next" hidden></button><p id="response"></p></aside>
+</div>
+<script type="module" src="discovery.js"></script>
+</html>
